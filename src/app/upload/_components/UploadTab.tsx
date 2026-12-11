@@ -5,13 +5,10 @@ import { Button, ErrorBanner, Select } from "@/components/admin/ui";
 import { t } from "@/lib/i18n";
 import { rateLimitMessage } from "@/lib/rate-limit-message";
 import { getConfig } from "@/lib/config";
+import { CORTEX_V2_MAX_FILE_BYTES } from "@/lib/upload-limits";
 import WebImportForm from "./WebImportForm";
 
 type Mode = "file" | "web";
-
-// Cortex v2's ingest daemon rejects single files larger than 20 MB. Keep the
-// client preflight in sync so the user gets the reason before the request.
-const CORTEX_V2_MAX_FILE_BYTES = 20 * 1024 * 1024;
 
 function formatMaxBytes(bytes: number): string {
   return `${Math.round(bytes / (1024 * 1024))} MB`;
@@ -51,15 +48,21 @@ export default function UploadTab() {
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
   const [mode, setMode] = useState<Mode>("file");
-  const [webEnabled, setWebEnabled] = useState(false);
+  // Web Import crawls in-process on v2, so it needs no backend crawl service.
+  // Keep a soft gate only when a v1-era proxy explicitly reports it disabled.
+  const [webEnabled, setWebEnabled] = useState(true);
 
-  // Web Import is gated on the backend (ENABLE_WEB_CRAWL + a crawl service).
-  // /api/features reports the resolved flag; hide the toggle when it's off.
   useEffect(() => {
     fetch("/api/proxy/api/features")
       .then((res) => (res.ok ? res.json() : null))
-      .then((data) => setWebEnabled(Boolean(data?.enable_web_crawl)))
-      .catch(() => setWebEnabled(false));
+      .then((data) => {
+        if (data && typeof data.enable_web_crawl === "boolean") {
+          setWebEnabled(data.enable_web_crawl);
+        }
+      })
+      .catch(() => {
+        // v2 has no /api/features — the in-process crawler stays available.
+      });
   }, []);
 
   const loadScope = useCallback(async () => {

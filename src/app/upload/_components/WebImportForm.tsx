@@ -17,8 +17,6 @@ interface DiscoveredLink {
   title: string;
 }
 
-type ContentFilter = "fit" | "raw" | "bm25";
-
 interface Toast {
   kind: "success" | "error";
   text: string;
@@ -28,6 +26,11 @@ interface Toast {
 interface TaskState {
   percent: number;
   message: string;
+}
+
+interface ImportSummary {
+  accepted: number;
+  failed: number;
 }
 
 const POLL_INTERVAL_MS = 1500;
@@ -42,8 +45,6 @@ export default function WebImportForm({
   setCollectionId: (id: string) => void;
 }) {
   const [urlsText, setUrlsText] = useState("");
-  const [contentFilter, setContentFilter] = useState<ContentFilter>("fit");
-  const [query, setQuery] = useState("");
 
   const [discoverOpen, setDiscoverOpen] = useState(false);
   const [discoverUrl, setDiscoverUrl] = useState("");
@@ -126,58 +127,76 @@ export default function WebImportForm({
     setDiscoverOpen(false);
   }
 
-  async function pollTask(taskId: string) {
+  function finishImport(summary: ImportSummary) {
+    const total = summary.accepted + summary.failed;
+    setToast({
+      kind: summary.accepted > 0 ? "success" : "error",
+      text: t("webImportDone", { imported: summary.accepted, total }),
+      hint:
+        summary.failed > 0
+          ? t("webImportFailedCount", { failed: summary.failed })
+          : t("webImportSuccessHint"),
+    });
+    setTask(null);
+    setImporting(false);
+    if (summary.accepted > 0) setUrlsText("");
+  }
+
+  /**
+   * Poll every ingest job (a batch can produce one per page) for a progress
+   * bar. The final imported count always comes from the route's
+   * `accepted_urls`/`failed_urls`, never from a job's entity counts.
+   */
+  async function pollJobs(jobIds: string[], summary: ImportSummary) {
     pollingRef.current = true;
+    if (jobIds.length === 0) {
+      finishImport(summary);
+      return;
+    }
     while (pollingRef.current) {
       await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
       if (!pollingRef.current) return;
-      let data: Record<string, unknown> = {};
-      try {
-        const res = await fetch(`/api/proxy/api/tasks/${encodeURIComponent(taskId)}`);
-        data = await res.json().catch(() => ({}));
-        if (!res.ok) continue; // transient — keep polling
-      } catch {
-        continue;
-      }
 
-      const status = data.status as string | undefined;
-      const percent = Number(data.progress_percent ?? 0);
-      const message = String(data.message ?? "");
+      const snapshots = await Promise.all(
+        jobIds.map(async (taskId) => {
+          try {
+            const res = await fetch(
+              `/api/proxy/api/tasks/${encodeURIComponent(taskId)}`
+            );
+            if (!res.ok) return null; // transient — keep polling
+            return (await res.json().catch(() => null)) as
+              | Record<string, unknown>
+              | null;
+          } catch {
+            return null;
+          }
+        })
+      );
+
+      const known = snapshots.filter(
+        (snapshot): snapshot is Record<string, unknown> => snapshot !== null
+      );
+      const percents = known
+        .map((snapshot) => Number(snapshot.progress_percent ?? 0))
+        .filter((value) => Number.isFinite(value));
+      const percent =
+        percents.length > 0
+          ? Math.round(percents.reduce((sum, value) => sum + value, 0) / percents.length)
+          : 0;
+      const message =
+        (known.find((snapshot) => snapshot.message)?.message as string | undefined) ||
+        t("webImportImporting");
       setTask({ percent, message });
 
-      if (status === "completed") {
+      const statuses = known.map((snapshot) => String(snapshot.status ?? ""));
+      const allSettled =
+        known.length === jobIds.length &&
+        statuses.every((status) =>
+          ["completed", "failed", "cancelled", "canceled"].includes(status)
+        );
+      if (allSettled) {
         pollingRef.current = false;
-        const result = (data.result ?? {}) as {
-          imported?: number;
-          failed?: number;
-          total?: number;
-        };
-        const imported = result.imported ?? 0;
-        const total = result.total ?? imported;
-        const failed = result.failed ?? 0;
-        setToast({
-          kind: imported > 0 ? "success" : "error",
-          text: t("webImportDone", { imported, total }),
-          hint:
-            failed > 0
-              ? t("webImportFailedCount", { failed })
-              : t("webImportSuccessHint"),
-        });
-        setTask(null);
-        setImporting(false);
-        if (imported > 0) {
-          setUrlsText("");
-        }
-        return;
-      }
-      if (status === "failed") {
-        pollingRef.current = false;
-        setToast({
-          kind: "error",
-          text: String(data.error || t("webImportTaskFailed")),
-        });
-        setTask(null);
-        setImporting(false);
+        finishImport(summary);
         return;
       }
     }
@@ -198,8 +217,6 @@ export default function WebImportForm({
         body: JSON.stringify({
           urls,
           collection_id: collectionId || null,
-          content_filter: contentFilter,
-          query: contentFilter === "bm25" ? query.trim() || undefined : undefined,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -214,11 +231,22 @@ export default function WebImportForm({
           )
         );
       }
-      if (!res.ok || !data.task_id) {
+      if (!res.ok) {
         throw new Error(data.error || t("webImportFailed"));
       }
-      // Hand off to the progress poller.
-      pollTask(data.task_id);
+
+      const summary: ImportSummary = {
+        accepted: Number(data.accepted_urls) || 0,
+        failed: Number(data.failed_urls) || 0,
+      };
+      const jobIds: string[] = Array.isArray(data.job_ids)
+        ? data.job_ids.filter((id: unknown): id is string => typeof id === "string")
+        : typeof data.task_id === "string"
+          ? [data.task_id]
+          : [];
+
+      // Hand off to the progress poller; completion uses the route's counts.
+      void pollJobs(jobIds, summary);
     } catch (err) {
       setToast({
         kind: "error",
@@ -381,27 +409,6 @@ export default function WebImportForm({
           </div>
         )}
       </div>
-
-      <Select
-        label={t("webImportContentFilter")}
-        value={contentFilter}
-        onChange={(e) => setContentFilter(e.target.value as ContentFilter)}
-        disabled={importing}
-      >
-        <option value="fit">{t("webImportFilterReadable")}</option>
-        <option value="raw">{t("webImportFilterFullPage")}</option>
-        <option value="bm25">{t("webImportFilterRelevance")}</option>
-      </Select>
-
-      {contentFilter === "bm25" && (
-        <Input
-          label={t("webImportRelevanceQuery")}
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder={t("webImportRelevanceQueryPlaceholder")}
-          disabled={importing}
-        />
-      )}
 
       {task && (
         <div className="space-y-1.5">

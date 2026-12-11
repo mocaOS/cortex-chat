@@ -54,7 +54,9 @@ export class BackendError extends Error {
   constructor(
     message: string,
     public status: number,
-    public code?: string
+    public code?: string,
+    /** `Retry-After` from the upstream response, preserved for the client. */
+    public retryAfter?: string
   ) {
     super(message);
     this.name = "BackendError";
@@ -112,7 +114,8 @@ async function call<T>(path: string, init?: RequestInit, options?: CallOptions):
     throw new BackendError(
       `Cortex backend ${init?.method ?? "GET"} ${path} -> ${res.status}: ${body.slice(0, 400)}`,
       res.status,
-      code
+      code,
+      res.headers.get("Retry-After") ?? undefined
     );
   }
   if (res.status === 204) return undefined as T;

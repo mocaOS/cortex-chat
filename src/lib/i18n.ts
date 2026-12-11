@@ -560,6 +560,13 @@ const translations = {
     noContentNote: "No content could be extracted from this file.",
     protectedNote:
       "The PDF is password-protected. Upload a decrypted copy to ingest it.",
+    enrichmentTierD: "Tier D",
+    enrichmentEmbedded: "Embedded",
+    enrichmentBasic: "Basic",
+    enrichmentPartial: "Partial",
+    enrichmentLowSignal: "Low signal",
+    enrichmentEnriching: "Enriching",
+    enrichmentTooltip: "Cortex enrichment: {status}",
 
     // Processing tab
     processingHeading: "Knowledge base processing",
@@ -1214,6 +1221,13 @@ const translations = {
     noContentNote: "Aus dieser Datei konnte kein Inhalt extrahiert werden.",
     protectedNote:
       "Das PDF ist passwortgeschützt. Lade eine entschlüsselte Kopie hoch, um es zu verarbeiten.",
+    enrichmentTierD: "Tier D",
+    enrichmentEmbedded: "Eingebettet",
+    enrichmentBasic: "Basis",
+    enrichmentPartial: "Teilweise",
+    enrichmentLowSignal: "Schwaches Signal",
+    enrichmentEnriching: "Anreicherung läuft",
+    enrichmentTooltip: "Cortex-Anreicherung: {status}",
     pendingQueued: "Ausstehende Verarbeitung gestartet.",
 
     // Processing tab

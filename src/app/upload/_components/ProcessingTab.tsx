@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Button, ErrorBanner } from "@/components/admin/ui";
+import { Button, ErrorBanner, Select } from "@/components/admin/ui";
 import { t } from "@/lib/i18n";
 import ConfirmModal from "./ConfirmModal";
 
@@ -419,6 +419,8 @@ export default function ProcessingTab() {
   const [stats, setStats] = useState<BackendStats | null>(null);
   const [graph, setGraph] = useState<BackendGraphStatus | null>(null);
   const [tasks, setTasks] = useState<BackendTask[]>([]);
+  const [collections, setCollections] = useState<{ id: string; name: string }[]>([]);
+  const [selectedScope, setSelectedScope] = useState<string>("");
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -427,12 +429,18 @@ export default function ProcessingTab() {
 
   const load = useCallback(async () => {
     try {
-      const [s, g, r] = await Promise.all([
+      const scopeQuery = selectedScope
+        ? `?collection_id=${encodeURIComponent(selectedScope)}`
+        : "";
+      const [s, g, r, c] = await Promise.all([
         fetch("/api/admin/library/stats").then((x) => x.json()),
-        fetch("/api/admin/library/graph/status").then((x) => x.json()),
+        fetch(`/api/admin/library/graph/status${scopeQuery}`).then((x) => x.json()),
         fetch("/api/admin/library/tasks?status=running&limit=20").then((x) =>
           x.json()
         ),
+        fetch("/api/admin/library/collections")
+          .then((x) => x.json())
+          .catch(() => ({})),
       ]);
       if (s.error) throw new Error(s.error);
       if (g.error) throw new Error(g.error);
@@ -440,11 +448,12 @@ export default function ProcessingTab() {
       setStats(s);
       setGraph(g);
       setTasks(r.tasks ?? []);
+      if (Array.isArray(c?.collections)) setCollections(c.collections);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : t("failedToLoad"));
     }
-  }, []);
+  }, [selectedScope]);
 
   useEffect(() => {
     load();
@@ -555,9 +564,16 @@ export default function ProcessingTab() {
   const processPendingBlock =
     busy === "pending"
       ? ""
-      : pendingDocs === 0 && phaseA.status !== "running"
+      : // v2 /stats has no pending_task_count; only block when the daemon
+        // positively reports an empty queue.
+        stats !== null &&
+        typeof stats.pending_task_count === "number" &&
+        stats.pending_task_count === 0 &&
+        phaseA.status !== "running"
       ? t("blockedNoPending")
       : "";
+  // Every maintenance action accepts a scope; "" = the daemon's default scope.
+  const scopeBody = selectedScope ? { collection_id: selectedScope } : undefined;
   const analyzeBlock =
     busy === "analyze"
       ? ""
@@ -602,6 +618,21 @@ export default function ProcessingTab() {
       <p className="text-[13px] max-w-3xl" style={{ color: "var(--fg2)" }}>
         {t("processingDescription")}
       </p>
+
+      <div className="max-w-xs">
+        <Select
+          label={t("collection")}
+          value={selectedScope}
+          onChange={(e) => setSelectedScope(e.target.value)}
+        >
+          <option value="">{t("allCollections")}</option>
+          {collections.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.name}
+            </option>
+          ))}
+        </Select>
+      </div>
 
       <ErrorBanner message={error} />
       {toast && (
@@ -682,7 +713,7 @@ export default function ProcessingTab() {
               run(
                 "/api/admin/library/documents/process-pending",
                 "pending",
-                undefined,
+                scopeBody,
                 t("pendingQueued")
               )
             }
@@ -705,7 +736,7 @@ export default function ProcessingTab() {
               run(
                 "/api/admin/library/graph/relationships/analyze",
                 "analyze",
-                {}
+                scopeBody ?? {}
               )
             }
             disabled={busy === "analyze" || !!analyzeBlock}
@@ -732,7 +763,7 @@ export default function ProcessingTab() {
         >
           <Button
             onClick={() =>
-              run("/api/admin/library/graph/communities/detect", "detect", {})
+              run("/api/admin/library/graph/communities/detect", "detect", scopeBody ?? {})
             }
             disabled={busy === "detect" || !!detectBlock}
             title={detectBlock || undefined}
@@ -744,7 +775,8 @@ export default function ProcessingTab() {
             onClick={() =>
               run(
                 "/api/admin/library/graph/communities/summarize",
-                "summarize"
+                "summarize",
+                scopeBody
               )
             }
             disabled={busy === "summarize" || !!summarizeBlock}
@@ -796,7 +828,7 @@ export default function ProcessingTab() {
           await run(
             "/api/admin/library/graph/relationships/analyze",
             "rebuild",
-            { rebuild: true }
+            { ...(scopeBody ?? {}), rebuild: true }
           );
         }}
       />
@@ -813,7 +845,7 @@ export default function ProcessingTab() {
           await run(
             "/api/admin/library/graph/cleanup",
             "cleanup",
-            undefined,
+            scopeBody,
             t("cleanupQueued")
           );
         }}

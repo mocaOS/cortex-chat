@@ -2,12 +2,8 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireAuth } from "@/lib/auth/session";
 import { getUserContentKey } from "@/lib/auth/backend-key";
-import {
-  discoverLinks,
-  isHttpUrl,
-  type CrawlRequest,
-  type DiscoverResult,
-} from "@/lib/backend/web-crawl";
+import { isHttpUrl } from "@/lib/backend/web-crawl";
+import { discoverForUrl } from "@/lib/backend/web-import-routes";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -17,52 +13,10 @@ export const runtime = "nodejs";
 // Crawling is SSRF-safe in-process (src/lib/backend/web-crawl.ts) — the daemon
 // no longer exposes a discover endpoint on Cortex v2.
 
-const bodySchema = z.object({ url: z.string().min(1), limit: z.number().int().min(1).max(100).optional() });
-
-/**
- * Map the crawler's DiscoverResult onto the payload WebImportForm expects:
- * `{ source_url, domain, links: [{ url, title }] }`. The link titles are the
- * URL pathname — the crawler only fetches the root page, so per-link titles are
- * not known until each page is crawled.
- */
-export function toDiscoverPayload(result: DiscoverResult): {
-  source_url: string;
-  domain: string;
-  links: { url: string; title: string }[];
-} {
-  let domain = "";
-  try {
-    domain = new URL(result.url).hostname;
-  } catch {
-    domain = result.url;
-  }
-  return {
-    source_url: result.url,
-    domain,
-    links: result.links.map((link) => {
-      let title = link;
-      try {
-        const parsed = new URL(link);
-        title = decodeURIComponent(parsed.pathname) || parsed.hostname;
-      } catch {
-        // keep the raw link as its own title
-      }
-      return { url: link, title };
-    }),
-  };
-}
-
-/** Discovery core, injectable transport for tests. */
-export async function discoverForUrl(
-  url: string,
-  opts: { limit?: number; request?: CrawlRequest } = {}
-): Promise<ReturnType<typeof toDiscoverPayload>> {
-  const result = await discoverLinks(url, {
-    limit: opts.limit,
-    request: opts.request,
-  });
-  return toDiscoverPayload(result);
-}
+const bodySchema = z.object({
+  url: z.string().min(1),
+  limit: z.number().int().min(1).max(100).optional(),
+});
 
 export async function POST(request: Request) {
   const { user } = await requireAuth();
@@ -95,15 +49,14 @@ export async function POST(request: Request) {
     const payload = await discoverForUrl(body.url, { limit: body.limit });
     return NextResponse.json(payload, { headers: { "X-Request-ID": requestId } });
   } catch (err) {
-    const status = err instanceof Error && /Private|loopback|resolves/.test(err.message)
-      ? 400
-      : 502;
+    const status =
+      err instanceof Error && /Private|loopback|resolves|not a valid/i.test(err.message)
+        ? 400
+        : 502;
     return NextResponse.json(
       {
         error:
-          err instanceof Error
-            ? err.message.slice(0, 400)
-            : "Link discovery failed.",
+          err instanceof Error ? err.message.slice(0, 400) : "Link discovery failed.",
       },
       { status, headers: { "X-Request-ID": requestId } }
     );

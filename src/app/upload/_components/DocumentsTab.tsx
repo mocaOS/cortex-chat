@@ -51,47 +51,63 @@ function isDocCompleted(status?: string): boolean {
   return s === "completed" || s === "complete" || s === "done" || s === "ready";
 }
 
-// Enrichment states that are settled enough to stop polling for. `partial` is
-// deliberately included: it means "Tier D covered what it could", not "a job is
-// still running", so polling on it would spin forever (reviewer note #7).
-const SETTLED_ENRICHMENT = new Set([
+// Cortex v2 Tier states that need no further automatic enrichment. `partial`
+// is deliberately NOT here: it means "some chunks enriched, at least one still
+// pending" — the daemon decides whether a job is still running.
+const TERMINAL_ENRICHMENT = new Set([
   "tier_d",
   "embedded",
   "basic",
   "skipped_low_signal",
-  "partial",
+]);
+
+const ACTIVE_ENRICHMENT = new Set([
+  "pending",
+  "processing",
+  "queued",
+  "running",
+  "in_progress",
+  "enriching",
 ]);
 
 /**
- * True only while a document is genuinely mid-pipeline. v2 maps any
- * non-terminal enrichment state to `status: "processing"` (including
- * `partial`), so status alone is not safe for polling or action gating.
+ * True while this document is genuinely mid-pipeline. `partial` alone is not
+ * enough (it can be an abandoned gap, and polling on it spun forever before),
+ * but an in-flight job reported by /tasks?status=running still refreshes the
+ * whole list. Explicitly-active Tier states and Tier-less v1 documents count.
  */
-function isActivelyProcessing(doc: BackendDocument): boolean {
+function isDocBusy(doc: BackendDocument): boolean {
   const enrichment = (doc.enrichment_status || "").toLowerCase();
-  if (SETTLED_ENRICHMENT.has(enrichment)) return false;
-  if (
-    ["pending", "processing", "queued", "running", "in_progress", "enriching"].includes(
-      enrichment
-    )
-  ) {
-    return true;
-  }
-  // Legacy/v1 documents without a Tier state fall back to the lifecycle field.
-  return isDocProcessing(doc.status);
+  if (TERMINAL_ENRICHMENT.has(enrichment)) return false;
+  if (ACTIVE_ENRICHMENT.has(enrichment)) return true;
+  // No Tier state yet (legacy/v1 document): fall back to the lifecycle field.
+  return !doc.enrichment_status && isDocProcessing(doc.status);
 }
 
-const ENRICHMENT_LABELS: Record<string, string> = {
-  tier_d: "Tier D",
-  embedded: "Embedded",
-  basic: "Basic",
-  partial: "Partial",
-  skipped_low_signal: "Low signal",
-  pending: "Enriching",
-  processing: "Enriching",
-  queued: "Enriching",
-  running: "Enriching",
+const ENRICHMENT_I18N: Record<
+  string,
+  | "enrichmentTierD"
+  | "enrichmentEmbedded"
+  | "enrichmentBasic"
+  | "enrichmentPartial"
+  | "enrichmentLowSignal"
+  | "enrichmentEnriching"
+> = {
+  tier_d: "enrichmentTierD",
+  embedded: "enrichmentEmbedded",
+  basic: "enrichmentBasic",
+  partial: "enrichmentPartial",
+  skipped_low_signal: "enrichmentLowSignal",
+  pending: "enrichmentEnriching",
+  processing: "enrichmentEnriching",
+  queued: "enrichmentEnriching",
+  running: "enrichmentEnriching",
 };
+
+function enrichmentLabel(status: string): string {
+  const key = ENRICHMENT_I18N[status.toLowerCase()];
+  return key ? t(key) : status;
+}
 
 function enrichmentTone(state: string): string {
   switch (state) {
@@ -108,18 +124,17 @@ function enrichmentTone(state: string): string {
 function EnrichmentChip({ status }: { status?: string }) {
   if (!status) return null;
   const key = status.toLowerCase();
-  const label = ENRICHMENT_LABELS[key] ?? status;
   return (
     <span
       className="text-[10.5px] uppercase tracking-[0.08em] px-2 py-0.5 rounded-[var(--radius-sm)] inline-block"
-      title={`Cortex enrichment: ${status}`}
+      title={t("enrichmentTooltip", { status })}
       style={{
         background: "var(--muted)",
         color: enrichmentTone(key),
         fontFamily: "var(--font-mono)",
       }}
     >
-      {label}
+      {enrichmentLabel(status)}
     </span>
   );
 }
@@ -196,7 +211,7 @@ function StatusChip({ status }: { status?: string }) {
 }
 
 function DocStatusCell({ doc }: { doc: BackendDocument }) {
-  const processing = isActivelyProcessing(doc);
+  const processing = isDocBusy(doc);
   const progress =
     typeof doc.processing_progress === "number"
       ? doc.processing_progress
@@ -269,6 +284,7 @@ export default function DocumentsTab() {
   const [collections, setCollections] = useState<Collection[]>([]);
   const [selectedCollection, setSelectedCollection] = useState<string>("");
   const [pendingCount, setPendingCount] = useState<number>(0);
+  const [activeJobs, setActiveJobs] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -282,12 +298,17 @@ export default function DocumentsTab() {
       const scopeQuery = selectedCollection
         ? `&collection_id=${encodeURIComponent(selectedCollection)}`
         : "";
-      const [d, c, s] = await Promise.all([
+      const [d, c, s, r] = await Promise.all([
         fetch(`/api/admin/library/documents?limit=${visibleLimit}${scopeQuery}`).then(
           (x) => x.json()
         ),
         fetch("/api/admin/library/collections").then((x) => x.json()),
         fetch("/api/admin/library/stats")
+          .then((x) => x.json())
+          .catch(() => ({})),
+        // Active ingest/enrich/reembed jobs — the authoritative "keep
+        // refreshing" signal, independent of per-document Tier state.
+        fetch("/api/admin/library/tasks?status=running&limit=20")
           .then((x) => x.json())
           .catch(() => ({})),
       ]);
@@ -298,6 +319,7 @@ export default function DocumentsTab() {
       setPendingCount(
         typeof s?.pending_task_count === "number" ? s.pending_task_count : 0
       );
+      setActiveJobs(Array.isArray(r?.tasks) ? r.tasks.length : 0);
     } catch (err) {
       setError(err instanceof Error ? err.message : t("failedToLoad"));
     } finally {
@@ -309,11 +331,12 @@ export default function DocumentsTab() {
     load();
   }, [load]);
 
-  // Poll while a doc is genuinely mid-processing or the backend reports
-  // pending tasks. `partial` documents are settled and never keep this alive.
+  // Refresh while a job is actually running (from tasks/stats) or a document is
+  // explicitly mid-enrichment. An abandoned `partial` document no longer spins
+  // the loop; a genuinely running enrichment never freezes the table.
   const pollingRef = useRef<number | null>(null);
   const anyProcessing =
-    docs.some((d) => isActivelyProcessing(d)) || pendingCount > 0;
+    activeJobs > 0 || pendingCount > 0 || docs.some((d) => isDocBusy(d));
 
   useEffect(() => {
     if (!anyProcessing) {
@@ -407,8 +430,8 @@ export default function DocumentsTab() {
     await load();
   }
 
-  const processPendingBlock =
-    pendingBusy ? "" : pendingCount === 0 ? t("blockedNoPending") : "";
+  // A manual admin action: never block on v2's absent pending_task_count.
+  const processPendingBlock = pendingBusy ? "" : "";
 
   return (
     <div className="space-y-5">
@@ -510,7 +533,7 @@ export default function DocumentsTab() {
               </tr>
             )}
             {docs.map((d) => {
-              const processing = isActivelyProcessing(d);
+              const processing = isDocBusy(d);
               const blockMsg = processing ? t("blockedDocProcessing") : "";
               return (
                 <tr key={d.id}>

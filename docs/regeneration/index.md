@@ -1,5 +1,13 @@
 # Cortex Chat — regeneration index
 
+Latest backend checkpoint — **Cortex v2 Slice 2B**, 2026-12-11: upload, web
+import, admin library/graph routes, group/content-role key minting and the
+upload UI moved onto the v2 `/v1/*` contract (ingest batch, in-process SSRF-safe
+web crawl, scope-aware admin actions, `scope:` normalization, 20,000,000-byte
+per-file cap). `npm run typecheck` and `npm test` (212/212) pass in the branch
+worktree; no push/browser proof. Full scope, changed files and non-claims:
+[`records/2026-12-11-cortex-v2-upgrade.md`](records/2026-12-11-cortex-v2-upgrade.md).
+
 Latest runtime checkpoint — **Node 26**, 2026-10-26: production images, CI and the
 documented local prerequisite move from EOL Node 20 (2026-04-30) to Node 26
 (v26.12.1, ABI147; LTS from 2026-10-28). `better-sqlite3`^12.11.1 (node-v147

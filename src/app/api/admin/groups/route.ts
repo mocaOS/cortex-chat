@@ -6,29 +6,9 @@ import { apiKeys, groups, users } from "@/lib/db/schema";
 import { requireAdmin } from "@/lib/auth/session";
 import { newId } from "@/lib/auth/crypto";
 import { encryptSecret } from "@/lib/auth/crypto";
-import { createBackendKey, ensureScopePrefix } from "@/lib/backend";
+import { mintGroupKey, normalizeCollectionIds } from "@/lib/backend/admin-routes";
 
 export const dynamic = "force-dynamic";
-
-/**
- * Canonicalise collection ids to Cortex v2 `scope:<slug>` form. The admin UI's
- * collection list already returns prefixed ids, but older rows/inputs may hold
- * bare slugs; normalising on write keeps local storage and the minted key
- * scopes identical. The `*` wildcard is preserved verbatim.
- */
-export function normalizeCollectionIds(ids: string[]): string[] {
-  return ids.map((id) => (id.trim() === "*" ? "*" : ensureScopePrefix(id)));
-}
-
-/** Mint the group's read key. Exported so the key contract is testable. */
-export function mintGroupKey(name: string, collectionIds: string[]) {
-  return createBackendKey({
-    permission: "read",
-    collection_ids: normalizeCollectionIds(collectionIds),
-    label: `group:${name}`,
-    name: `cortex-chat group:${name}`,
-  });
-}
 
 export async function GET() {
   try {

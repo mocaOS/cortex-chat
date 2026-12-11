@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { User } from "@/lib/db/schema";
 import type { RawHttpResponse, CrawlRequest } from "@/lib/backend/web-crawl";
+import { CORTEX_V2_MAX_FILE_BYTES } from "@/lib/upload-limits";
 
 // Slice 2B route contracts: scope propagation on every admin library action,
 // upload batching through the caller's content key, web-import discover/crawl,
@@ -17,34 +18,29 @@ import type { RawHttpResponse, CrawlRequest } from "@/lib/backend/web-crawl";
 import {
   parseDocumentsQuery,
   listDocumentsForAdmin,
-} from "@/app/api/admin/library/documents/route";
-import {
   decodeSourceUri,
   documentActionTarget,
   deleteDocumentForTarget,
-} from "@/app/api/admin/library/documents/[id]/route";
-import { reprocessDocumentForTarget } from "@/app/api/admin/library/documents/[id]/reprocess/route";
-import { processPendingForRequest } from "@/app/api/admin/library/documents/process-pending/route";
-import { parseGraphScope } from "@/app/api/admin/library/graph/status/route";
+  reprocessDocumentForTarget,
+  processPendingForRequest,
+  parseGraphScope,
+  normalizeCollectionIds,
+  mintGroupKey,
+  normalizeContentScopes,
+  mintContentKey,
+} from "@/lib/backend/admin-routes";
 import {
-  CORTEX_V2_MAX_FILE_BYTES,
   handleUpload,
   isCollectionAllowed,
-} from "@/app/api/me/upload/route";
-import { runWebImport } from "@/app/api/me/web-import/route";
+  filterCollectionsByScope,
+} from "@/lib/backend/upload-routes";
 import {
+  runWebImport,
   discoverForUrl,
   toDiscoverPayload,
-} from "@/app/api/me/web-import/discover/route";
-import { filterCollectionsByScope } from "@/app/api/me/upload-scope/route";
-import {
-  mintGroupKey,
-  normalizeCollectionIds,
-} from "@/app/api/admin/groups/route";
-import {
-  mintContentKey,
-  normalizeContentScopes,
-} from "@/app/api/admin/content-roles/route";
+  handleWebImport,
+  WebImportError,
+} from "@/lib/backend/web-import-routes";
 
 const workDir = mkdtempSync(join(tmpdir(), "cortex-chat-s2b-routes-"));
 process.env.DATABASE_PATH = join(workDir, "routes.db");
@@ -249,7 +245,10 @@ test("listDocumentsForAdmin aggregates across scopes when no scope is given", as
 
 test("decodeSourceUri tolerates Next's already-decoded ids and encoded slashes", () => {
   assert.equal(decodeSourceUri("upload%3A%2F%2Fhandbook.md"), "upload://handbook.md");
+  assert.equal(decodeSourceUri("upload%3a%2f%2fhandbook.md"), "upload://handbook.md");
   assert.equal(decodeSourceUri("upload://handbook.md"), "upload://handbook.md");
+  // Literal percent-escapes in a filename must NOT be double-decoded.
+  assert.equal(decodeSourceUri("upload://Q1%20review.md"), "upload://Q1%20review.md");
   assert.equal(decodeSourceUri("upload://100%.md"), "upload://100%.md");
 });
 
@@ -381,9 +380,6 @@ test("handleUpload batches the file through ingestFilesBatch with the v2 scope",
       );
       return json({ success: true, jobId: "job_upload" });
     }
-    if (call.url.endsWith("/v1/enrich")) {
-      return json({ success: true, jobId: "enrich_upload" });
-    }
     throw new Error(`unexpected ${call.url}`);
   };
 
@@ -412,13 +408,10 @@ test("handleUpload batches the file through ingestFilesBatch with the v2 scope",
   assert.equal(data.collectionId, "scope:team");
   assert.equal(data.jobId, "job_upload");
 
-  // The targeted enrichment is fire-and-forget — let its fetch fly.
+  // No eager /v1/enrich: Cortex v2's own maybeAutoEnrich runs on ingest
+  // completion, so the route must not race it.
   await new Promise((resolveTick) => setTimeout(resolveTick, 10));
-  const enrich = calls.find((call) => call.url.endsWith("/v1/enrich"));
-  assert.deepEqual(enrich?.body, {
-    scope: "scope:team",
-    sourceUri: "upload://handbook.md",
-  });
+  assert.equal(calls.some((call) => call.url.endsWith("/v1/enrich")), false);
 
   const usage = sqlite
     .prepare("SELECT kind, collection_id, metadata FROM usage_events")
@@ -450,6 +443,29 @@ test("handleUpload rejects files above Cortex v2's 20 MB per-file cap before upl
   const data = (await response.json()) as { error: string };
   assert.match(data.error, /20 MB/);
   assert.equal(calls.length, 0);
+});
+
+test("handleUpload forwards Retry-After from an upstream 429", async () => {
+  handler = () =>
+    new Response(JSON.stringify({ error: "slow down" }), {
+      status: 429,
+      headers: { "content-type": "application/json", "Retry-After": "7" },
+    });
+
+  const form = new FormData();
+  form.set("file", new File(["x"], "note.md"));
+
+  const response = await handleUpload({
+    user: adminUser(),
+    request: new Request("http://localhost/api/me/upload", {
+      method: "POST",
+      body: form,
+    }),
+  });
+
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("Retry-After"), "7");
+  assert.equal(response.headers.get("X-Request-ID") !== null, true);
 });
 
 // --- Web import: discover + crawl -------------------------------------------
@@ -497,6 +513,14 @@ test("runWebImport crawls every URL and ingests it into the requested scope", as
       assert.equal(body.chunk, true);
       return json({ success: true, jobId: `job_${calls.length}` });
     }
+    if (new URL(call.url).pathname === "/v1/ingest/status") {
+      // The 5 s ingest wait polls this; answer completed so enrichment is
+      // triggered only after the chunks exist.
+      return json({
+        success: true,
+        job: { id: "job", status: "completed", totalFiles: 1, processedFiles: 1 },
+      });
+    }
     if (call.url.endsWith("/v1/enrich")) {
       return json({ success: true, jobId: "enrich_web" });
     }
@@ -519,12 +543,17 @@ test("runWebImport crawls every URL and ingests it into the requested scope", as
     calls.filter((call) => call.url.endsWith("/v1/ingest/batch")).length,
     2
   );
+  // Enrichment runs only after the ingest status reports completion.
+  assert.equal(calls.some((call) => call.url.endsWith("/v1/enrich")), true);
 });
 
 test("runWebImport counts invalid URLs as failures and still imports the rest", async () => {
   handler = (call) => {
     if (call.url.endsWith("/v1/ingest/batch")) {
       return json({ success: true, jobId: "job_ok" });
+    }
+    if (new URL(call.url).pathname === "/v1/ingest/status") {
+      return json({ success: true, job: { id: "job_ok", status: "completed" } });
     }
     if (call.url.endsWith("/v1/enrich")) {
       return json({ success: true, jobId: "enrich_ok" });
@@ -540,6 +569,65 @@ test("runWebImport counts invalid URLs as failures and still imports the rest", 
   assert.equal(result.accepted_urls, 1);
   assert.equal(result.failed_urls, 1);
 });
+
+test("runWebImport reports 400 when every URL is invalid or SSRF-blocked", async () => {
+  handler = () => {
+    throw new Error("fetch should not run for invalid URLs");
+  };
+
+  await assert.rejects(
+    () =>
+      runWebImport({
+        urls: ["not-a-url", "ftp://example.com/file"],
+        apiKey: "cortex_in_user",
+        request: htmlRequest(CRAWL_HTML),
+      }),
+    (err: unknown) =>
+      err instanceof WebImportError &&
+      err.status === 400 &&
+      /not a valid/.test(err.message)
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("runWebImport rejects a batch above the 20-URL cap", async () => {
+  await assert.rejects(
+    () =>
+      runWebImport({
+        urls: Array.from({ length: 21 }, (_, i) => `http://1.1.1.1/p${i}`),
+        apiKey: "cortex_in_user",
+        request: htmlRequest(CRAWL_HTML),
+      }),
+    (err: unknown) =>
+      err instanceof WebImportError &&
+      err.status === 400 &&
+      /At most 20 URLs/.test(err.message)
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("handleWebImport forwards Retry-After from an upstream 429", async () => {
+  handler = (call) => {
+    if (call.url.endsWith("/v1/ingest/batch")) {
+      return new Response(JSON.stringify({ error: "slow down" }), {
+        status: 429,
+        headers: { "content-type": "application/json", "Retry-After": "9" },
+      });
+    }
+    throw new Error(`unexpected ${call.url}`);
+  };
+
+  const response = await handleWebImport({
+    user: adminUser(),
+    body: { urls: ["http://1.1.1.1/x"], collection_id: null },
+    request: new Request("http://localhost/api/me/web-import", {
+      method: "POST",
+    }),
+    transport: htmlRequest(CRAWL_HTML),
+  });
+
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get("Retry-After"), "9");});
 
 // --- Groups / content roles: key minting ------------------------------------
 

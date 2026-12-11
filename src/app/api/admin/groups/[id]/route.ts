@@ -5,7 +5,7 @@ import { db } from "@/lib/db/client";
 import { apiKeys, groups } from "@/lib/db/schema";
 import { requireAdmin } from "@/lib/auth/session";
 import { deleteBackendKey, updateBackendKey } from "@/lib/backend";
-import { normalizeCollectionIds } from "../route";
+import { normalizeCollectionIds } from "@/lib/backend/admin-routes";
 
 export const dynamic = "force-dynamic";
 
