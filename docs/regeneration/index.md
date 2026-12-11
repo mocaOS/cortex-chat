@@ -1,11 +1,14 @@
 # Cortex Chat — regeneration index
 
-Latest backend checkpoint — **Cortex v2 Slice 2B**, 2026-12-11: upload, web
-import, admin library/graph routes, group/content-role key minting and the
-upload UI moved onto the v2 `/v1/*` contract (ingest batch, in-process SSRF-safe
-web crawl, scope-aware admin actions, `scope:` normalization, 20,000,000-byte
-per-file cap). `npm run typecheck` and `npm test` (212/212) pass in the branch
-worktree; no push/browser proof. Full scope, changed files and non-claims:
+Latest backend checkpoint — **Cortex v2 Slices 2A + 2B**, 2026-12-11: the chat
+surface (`/api/ask/stream` → the in-process recall + writer engine,
+`/api/proxy/[...path]` → native `/v1/*` calls behind the strict allowlist,
+`/api/me/souls/generate` → recall-only research, new public `/api/health`) and
+the content/admin surface (upload, web import, admin library/graph routes,
+group/content-role key minting, upload UI) moved onto the v2 `/v1/*` contract.
+`npm run typecheck` and `npm test` pass in both branch worktrees (Slice 2B
+212/212; Slice 2A 242/242 on top of merged 2B); no push/browser proof. Full
+scope, changed files and non-claims:
 [`records/2026-12-11-cortex-v2-upgrade.md`](records/2026-12-11-cortex-v2-upgrade.md).
 
 Latest runtime checkpoint — **Node 26**, 2026-10-26: production images, CI and the

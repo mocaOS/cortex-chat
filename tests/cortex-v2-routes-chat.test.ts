@@ -1,6 +1,6 @@
 import { test, before, after, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import Database from "better-sqlite3";
@@ -44,8 +44,13 @@ import {
   usageEvents,
 } from "@/lib/db/schema";
 import { encryptSecret } from "@/lib/auth/crypto";
-import { proxyRoute, isProxyAllowed } from "@/app/api/proxy/[...path]/route";
-import { handleAskStream } from "@/app/api/ask/stream/route";
+import {
+  proxyRoute,
+  isProxyAllowed,
+  handleAskStream,
+  collectionAllowed,
+  isWriterConfigured,
+} from "@/lib/backend/chat-routes";
 import { GET as healthGET } from "@/app/api/health/route";
 
 const GROUP_KEY = "cortex_group_read_key";
@@ -384,6 +389,46 @@ test("GET /api/evidence/:id is an allowlisted alias for the same assembly", asyn
   assert.equal(body.chunks.length, 2);
 });
 
+test("document reads enforce an optional ?scope=/?collection_id= against the group allowlist", async () => {
+  handler = (call) => {
+    if (call.url.includes("/v1/evidence/by-source")) {
+      const url = new URL(call.url);
+      assert.equal(url.searchParams.get("sourceUri"), "upload://docs/guide.md");
+      assert.equal(url.searchParams.get("scope"), "scope:team-docs");
+      return json({ items: EVIDENCE_ITEMS });
+    }
+    return json({ evidence: EVIDENCE_ITEMS[0] });
+  };
+  // Bare id in the query string is normalized before it reaches the daemon.
+  const allowed = await proxy(
+    "GET",
+    "/api/documents/ev_b/content?collection_id=team-docs"
+  );
+  assert.equal(allowed.status, 200);
+
+  const before = calls.length;
+  const blocked = await proxy(
+    "GET",
+    "/api/evidence/ev_b?scope=scope:someone-elses-docs"
+  );
+  assert.equal(blocked.status, 403);
+  assert.equal(calls.length, before, "an off-scope read never reaches Cortex");
+});
+
+test("malformed percent-encoding in a document/task id is a 400, never a 502", async () => {
+  const document = await proxy("GET", "/api/documents/ev%ZZ/content");
+  assert.equal(document.status, 400);
+  assert.deepEqual(await document.json(), {
+    error: "Invalid document or task identifier",
+  });
+  const task = await proxy("GET", "/api/tasks/enrich%ZZ");
+  assert.equal(task.status, 400);
+  assert.deepEqual(await task.json(), {
+    error: "Invalid document or task identifier",
+  });
+  assert.equal(calls.length, 0);
+});
+
 // ---------------------------------------------------------------------------
 // POST /api/ask (non-streaming)
 // ---------------------------------------------------------------------------
@@ -494,6 +539,42 @@ test("POST /api/ask maps daemon rate limits to 429 + Retry-After and passes 403 
   handler = () => json({ error: "scope forbidden", code: "scope.forbidden" }, 403);
   const forbidden = await proxy("POST", "/api/ask", { body: { question: "q" } });
   assert.equal(forbidden.status, 403);
+});
+
+test("POST /api/ask forwards the daemon's own Retry-After on 429 (per-minute fallback only when absent)", async () => {
+  process.env.LLM_BASE_URL = "http://llm.test/v1";
+  process.env.LLM_API_KEY = "llm-fixture-key";
+  handler = () =>
+    json({ error: "rate limited", code: "rate_limited" }, 429, {
+      "Retry-After": "17",
+    });
+  const withHeader = await proxy("POST", "/api/ask", { body: { question: "q" } });
+  assert.equal(withHeader.status, 429);
+  assert.equal(withHeader.headers.get("retry-after"), "17");
+
+  handler = () => json({ error: "rate limited" }, 429);
+  const withoutHeader = await proxy("POST", "/api/ask", {
+    body: { question: "q" },
+  });
+  assert.equal(withoutHeader.status, 429);
+  assert.equal(withoutHeader.headers.get("retry-after"), "60");
+});
+
+test("POST /api/ask validates collection_id type and question bounds", async () => {
+  process.env.LLM_BASE_URL = "http://llm.test/v1";
+  process.env.LLM_API_KEY = "llm-fixture-key";
+  const cases: unknown[] = [
+    { question: "q", collection_id: 5 },
+    { question: "q", collection_id: { id: "team-docs" } },
+    { question: "   " },
+    { question: "x".repeat(20_001) },
+    { collection_id: "team-docs" },
+  ];
+  for (const body of cases) {
+    const res = await proxy("POST", "/api/ask", { body });
+    assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(body).slice(0, 60)}`);
+  }
+  assert.equal(calls.length, 0, "invalid payloads never reach Cortex");
 });
 
 // ---------------------------------------------------------------------------
@@ -666,6 +747,162 @@ test("structural: SourceModal percent-encodes the document id and falls back to 
     src.includes("c.id === source.chunk_id"),
     "highlighting must fall back to chunk identity after breadcrumb stripping"
   );
+  assert.ok(
+    src.includes("stripBreadcrumb("),
+    "the passage's breadcrumb must be stripped before the body comparison"
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Canonical helpers + route-export boundary
+// ---------------------------------------------------------------------------
+
+test("canonical helpers: one scope matcher (bare/scope:/wildcard) and one writer gate", () => {
+  // Same rule the content routes use: an empty allowlist means all.
+  assert.equal(collectionAllowed("team-docs", []), true);
+  assert.equal(collectionAllowed("team-docs", ["scope:team-docs"]), true);
+  assert.equal(collectionAllowed("scope:team-docs", ["team-docs"]), true);
+  assert.equal(collectionAllowed("team-docs", ["*"]), true);
+  assert.equal(collectionAllowed("other", ["scope:team-docs"]), false);
+  // No collection named = the group key's own scope decides.
+  assert.equal(collectionAllowed(null, ["scope:team-docs"]), true);
+
+  // Venice (default endpoint) without a key is unconfigured; a keyless local
+  // OpenAI-compatible router is configured.
+  assert.equal(isWriterConfigured(), false);
+  process.env.LLM_BASE_URL = "http://llm.test/v1";
+  assert.equal(isWriterConfigured(), true);
+});
+
+test("X-Request-ID is echoed on every early exit in both handlers", async () => {
+  const signal = new AbortController().signal;
+  const earlyStream: { label: string; res: Response }[] = [];
+  earlyStream.push({
+    label: "stream 401",
+    res: await handleAskStream({
+      ctx: null,
+      bodyText: "{}",
+      requestId: "req-early",
+      signal,
+    }),
+  });
+  earlyStream.push({
+    label: "stream 400 (bad json)",
+    res: await streamRequest("{not json", "req-early"),
+  });
+  earlyStream.push({
+    label: "stream 400 (bad payload)",
+    res: await streamRequest({ question: "" }, "req-early"),
+  });
+  earlyStream.push({
+    label: "stream 403 (off-scope)",
+    res: await streamRequest(
+      { question: "q", collection_id: "scope:other" },
+      "req-early"
+    ),
+  });
+  earlyStream.push({
+    label: "stream 503 (no writer)",
+    res: await streamRequest({ question: "q" }, "req-early"),
+  });
+  const url = "http://app.test/api/proxy";
+  earlyStream.push({
+    label: "proxy 401",
+    res: await proxyRoute({
+      ctx: null,
+      method: "GET",
+      url: `${url}/api/collections`,
+      requestId: "req-early",
+    }),
+  });
+  earlyStream.push({
+    label: "proxy 404",
+    res: await proxy("GET", "/api/file", { requestId: "req-early" }),
+  });
+  earlyStream.push({
+    label: "proxy 400 (bad body)",
+    res: await proxyRoute({
+      ctx,
+      method: "POST",
+      url: `${url}/api/ask`,
+      requestId: "req-early",
+      bodyText: "{not json",
+    }),
+  });
+  earlyStream.push({
+    label: "proxy 503 (no writer)",
+    res: await proxy("POST", "/api/ask", {
+      body: { question: "q" },
+      requestId: "req-early",
+    }),
+  });
+
+  for (const { label, res } of earlyStream) {
+    assert.ok(
+      [400, 401, 403, 404, 503].includes(res.status),
+      `${label} must be an early exit (got ${res.status})`
+    );
+    assert.equal(
+      res.headers.get("x-request-id"),
+      "req-early",
+      `${label} must echo X-Request-ID`
+    );
+  }
+  assert.equal(calls.length, 0, "early exits never reach Cortex");
+});
+
+function listRouteFiles(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) return listRouteFiles(full);
+    return entry.name === "route.ts" ? [full] : [];
+  });
+}
+
+test("every src/app/api/**/route.ts exports only HTTP verbs + Next segment config", () => {
+  // Next.js 16 route handlers may only export HTTP methods and route segment
+  // config; helper exports belong in a `src/lib/**` module (Slice 2A review
+  // blocker #1). This gate walks the whole API tree.
+  const ALLOWED = new Set([
+    "GET",
+    "POST",
+    "PUT",
+    "PATCH",
+    "DELETE",
+    "HEAD",
+    "OPTIONS",
+    "dynamic",
+    "dynamicParams",
+    "revalidate",
+    "fetchCache",
+    "runtime",
+    "preferredRegion",
+    "maxDuration",
+    "experimental_ppr",
+  ]);
+  const root = resolve(process.cwd(), "src/app/api");
+  const files = listRouteFiles(root);
+  assert.ok(files.length >= 40, `expected the full API tree, found ${files.length}`);
+  for (const file of files) {
+    const src = readFileSync(file, "utf8");
+    const rel = file.slice(process.cwd().length + 1);
+    const named = [
+      ...src.matchAll(
+        /^export\s+(?:async\s+)?(?:const|let|var|function|class|interface|type|enum)\s+([A-Za-z0-9_$]+)/gm
+      ),
+    ].map((match) => match[1]);
+    const grouped = [
+      ...src.matchAll(/^export\s*\{([^}]*)\}/gm),
+    ].flatMap((match) =>
+      match[1]
+        .split(",")
+        .map((entry) => entry.trim().split(/\s+as\s+/).pop() ?? "")
+        .filter(Boolean)
+    );
+    for (const name of [...named, ...grouped]) {
+      assert.ok(ALLOWED.has(name), `${rel} exports non-route symbol "${name}"`);
+    }
+  }
 });
 
 // ---------------------------------------------------------------------------

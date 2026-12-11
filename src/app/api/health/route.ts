@@ -11,7 +11,7 @@ export const dynamic = "force-dynamic";
 // a probe is a status code, not a debug dump.
 const CORTEX_HEALTH_TIMEOUT_MS = 3_000;
 
-export interface CortexHealth {
+interface CortexHealth {
   reachable: boolean;
   /** HTTP status of the daemon's /health (null when the call failed). */
   status: number | null;
@@ -19,7 +19,7 @@ export interface CortexHealth {
   tier: string | null;
 }
 
-export interface HealthReport {
+interface HealthReport {
   /** App readiness: the local database opened and answered. */
   ok: boolean;
   db: "ok" | "error";

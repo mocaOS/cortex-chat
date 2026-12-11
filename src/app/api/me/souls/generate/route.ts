@@ -104,7 +104,8 @@ export async function POST(request: Request) {
     request.headers.get("x-request-id") ?? crypto.randomUUID();
 
   // v2 writes with the app's own model — say so up front instead of a stale
-  // "not configured" 500 after the research phase burned recall calls.
+  // "not configured" 500 after the research phase burned recall calls. This is
+  // the same canonical gate as `isWriterConfigured()` in chat-routes.
   const llm = getPersonalityLlmConfig();
   if (!llm) {
     return NextResponse.json(

@@ -56,14 +56,33 @@ interface ChunkLocation {
 }
 
 /**
+ * Mirrors the daemon's snippet cleaner (`stripBreadcrumb` in
+ * `src/lib/backend/index.ts`): structural chunks carry a heading breadcrumb
+ * (`Guide > Install`) ahead of the body. Server-only module, so the rule is
+ * repeated here for the highlight matcher.
+ */
+function stripBreadcrumb(content: string): string {
+  const text = content.replace(/\r\n?/g, "\n").trim();
+  const split = text.indexOf("\n\n");
+  if (split > 0 && split <= 200) {
+    const head = text.slice(0, split);
+    if (head.includes(" > ") || /^#{1,6}\s/.test(head)) {
+      return text.slice(split + 2).trim();
+    }
+  }
+  return text;
+}
+
+/**
  * Locate the cited passage inside the reassembled document.
  *
  * Cortex v2 strips heading breadcrumbs from chunk bodies and re-chunks on
  * ingest, so the recalled `source.content` is not guaranteed to appear
  * verbatim in the assembled text. Order of evidence:
  *   1. the cited chunk id (`chunk.id === source.chunk_id`),
- *   2. a chunk whose stripped body equals the passage,
- *   3. the passage as a substring of the assembled text (legacy rows),
+ *   2. a chunk whose breadcrumb-stripped body equals the passage's,
+ *   3. the passage (or its stripped body) as a substring of the assembled
+ *      text — legacy rows,
  *   4. no anchor — render the document unhighlighted.
  */
 function locateSourceChunk(
@@ -72,6 +91,7 @@ function locateSourceChunk(
 ): ChunkLocation | null {
   const wanted = source.content.trim();
   if (!wanted) return null;
+  const wantedBody = stripBreadcrumb(wanted);
   const ordered = [...chunks].sort((a, b) => a.chunk_index - b.chunk_index);
   const join = (list: ContentChunk[]) =>
     list
@@ -81,24 +101,31 @@ function locateSourceChunk(
 
   let index = ordered.findIndex((c) => c.id === source.chunk_id);
   if (index === -1) {
-    index = ordered.findIndex((c) => c.content.trim() === wanted);
+    index = ordered.findIndex(
+      (c) =>
+        stripBreadcrumb(c.content) === wantedBody ||
+        c.content.trim() === wanted
+    );
   }
   if (index !== -1) {
     return {
       before: join(ordered.slice(0, index)),
-      // Prefer what the answer actually quoted; fall back to the stored chunk.
-      chunk: wanted || ordered[index].content.trim(),
+      // Highlight what the answer actually quoted.
+      chunk: wanted,
       after: join(ordered.slice(index + 1)),
     };
   }
 
   const full = join(ordered);
-  const at = full.indexOf(wanted);
+  const atWanted = full.indexOf(wanted);
+  const atBody = atWanted === -1 ? full.indexOf(wantedBody) : -1;
+  const at = atWanted !== -1 ? atWanted : atBody;
   if (at === -1) return null;
+  const matched = at === atWanted ? wanted : wantedBody;
   return {
     before: full.slice(0, at),
-    chunk: wanted,
-    after: full.slice(at + wanted.length),
+    chunk: matched,
+    after: full.slice(at + matched.length),
   };
 }
 
