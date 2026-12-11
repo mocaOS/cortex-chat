@@ -43,8 +43,12 @@ async function cortexHealth(): Promise<CortexHealth> {
     tier: null,
   };
   try {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (process.env.BACKEND_ADMIN_API_KEY) {
+      headers["X-API-Key"] = process.env.BACKEND_ADMIN_API_KEY;
+    }
     const res = await fetch(`${getBackendUrl()}/health`, {
-      headers: { Accept: "application/json" },
+      headers,
       signal: AbortSignal.timeout(CORTEX_HEALTH_TIMEOUT_MS),
     });
     if (!res.ok) {
