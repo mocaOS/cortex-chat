@@ -9,8 +9,12 @@ services:
         # Release naming for GlitchTip; Coolify populates SOURCE_COMMIT.
         SOURCE_COMMIT: ${SOURCE_COMMIT:-}
     environment:
-      CORTEX_API_URL: ${CORTEX_API_URL:-http://localhost:8000}
+      CORTEX_API_URL: ${CORTEX_API_URL:-http://localhost:8787}
       BACKEND_ADMIN_API_KEY: ${BACKEND_ADMIN_API_KEY}
+      # Writer / synthesis model (OpenAI-compatible; Venice by default).
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.venice.ai/api/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-v4-1-flash-1017-uncensored}
       SUPERADMIN_EMAIL: ${SUPERADMIN_EMAIL}
       SUPERADMIN_PASSWORD: ${SUPERADMIN_PASSWORD}
       APP_ENCRYPTION_KEY: ${APP_ENCRYPTION_KEY}

@@ -3,7 +3,12 @@ import { and, eq, isNull } from "drizzle-orm";
 import { db } from "@/lib/db/client";
 import { apiKeys, appSettings, groups, users } from "@/lib/db/schema";
 import { encryptSecret, newId } from "@/lib/auth/crypto";
-import { createBackendKey, deleteBackendKey } from "@/lib/backend";
+import {
+  createBackendKey,
+  createCollection,
+  deleteBackendKey,
+  listBackendCollections,
+} from "@/lib/backend";
 
 const MARKER_KEY = "defaultGroupProvisioned";
 const GROUP_NAME = "Full Access";
@@ -55,12 +60,22 @@ async function retryLoop(attemptNo: number): Promise<void> {
 async function attemptOnce(): Promise<boolean> {
   if (alreadyProvisioned()) return true;
 
-  const backendKey = await createBackendKey({
-    permission: "read",
-    collection_ids: [], // empty = all collections
-    label: `group:${GROUP_NAME}`,
-    name: `cortex-chat group:${GROUP_NAME}`,
-  });
+  // Prove the daemon is reachable and see the Cortex v2 scopes it already has.
+  // A brand-new database still ships `scope:private`; an empty list would mean
+  // a custom daemon, so give it one honest place to search.
+  const existingScopes = await listBackendCollections();
+  if (existingScopes.length === 0) {
+    await createCollection("General", "Created automatically on first start.");
+  }
+
+  // Empty collection ids = every scope the key's role can reach. Mint through
+  // Cortex v2's `POST /v1/keys` (read role) with a human name; the daemon
+  // returns the plaintext secret exactly once.
+  const backendKey = await createBackendKey(
+    `cortex-chat group:${GROUP_NAME}`,
+    "read",
+    []
+  );
   try {
     provision(backendKey.id, backendKey.key);
   } catch (err) {

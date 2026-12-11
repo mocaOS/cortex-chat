@@ -94,7 +94,7 @@ function validateRequiredEnv(): void {
 
   if (!process.env.BACKEND_ADMIN_API_KEY) {
     errors.push(
-      "BACKEND_ADMIN_API_KEY is required (admin-tier Cortex backend key, e.g. moca_admin_...)."
+      "BACKEND_ADMIN_API_KEY is required (admin-tier Cortex backend key, e.g. cortex_ad_...)."
     );
   }
 
@@ -140,6 +140,10 @@ function validateRequiredEnv(): void {
   // set, the matching model must be too.
   errors.push(...validateVoiceEnv());
 
+  // Writer/synthesis model is optional (defaults to Venice), but an explicitly
+  // set LLM_BASE_URL must be a usable http(s) URL.
+  errors.push(...validateLlmEnv());
+
   // SSO is optional (feature-gated on OIDC_ISSUER_URL); when the issuer is
   // set, client id + secret + APP_BASE_URL (redirect URI) must be too.
   errors.push(...validateOidcEnv());
@@ -154,4 +158,25 @@ function validateRequiredEnv(): void {
     const body = errors.map((e) => `  - ${e}`).join("\n");
     throw new Error(`${header}\n${body}`);
   }
+}
+
+// LLM_BASE_URL / LLM_API_KEY / LLM_MODEL configure the OpenAI-compatible
+// writer model (Venice by default). All optional, but a set base URL must be
+// an absolute http(s) URL — never parsed as a path or handed to fetch raw.
+function validateLlmEnv(): string[] {
+  const errors: string[] = [];
+  const baseUrl = process.env.LLM_BASE_URL?.trim();
+  if (baseUrl) {
+    try {
+      const parsed = new URL(baseUrl);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        errors.push("LLM_BASE_URL must start with http:// or https://.");
+      }
+    } catch {
+      errors.push(
+        "LLM_BASE_URL must be an absolute URL (e.g. https://api.venice.ai/api/v1)."
+      );
+    }
+  }
+  return errors;
 }
