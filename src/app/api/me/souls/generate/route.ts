@@ -76,32 +76,42 @@ function digestAnswer(
 }
 
 export async function POST(request: Request) {
+  // One id per user action: forwarded to /v1/recall and the writer model and
+  // echoed to the client (including early exits), so every leg correlates.
+  const requestId =
+    request.headers.get("x-request-id") ?? crypto.randomUUID();
+  const reqHeaders = { "X-Request-ID": requestId };
+
   const ctx = await getAuth();
   if (!ctx) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json(
+      { error: "Unauthorized" },
+      { status: 401, headers: reqHeaders }
+    );
   }
   // Shared demo account: each run fires a batch of recalls plus a writer
   // completion — an unmetered cost sink on a public instance.
   const blocked = forbidDemo(ctx.user);
-  if (blocked) return blocked;
+  if (blocked) {
+    blocked.headers.set("X-Request-ID", requestId);
+    return blocked;
+  }
   const resolved = getGroupChatKey(ctx.user);
   if (!resolved) {
     return NextResponse.json(
       { error: "No chat access. Ask an administrator to assign you to a group." },
-      { status: 403 }
+      { status: 403, headers: reqHeaders }
     );
   }
 
   const parsed = Body.safeParse(await request.json().catch(() => ({})));
   if (!parsed.success) {
-    return NextResponse.json({ error: "Invalid payload" }, { status: 400 });
+    return NextResponse.json(
+      { error: "Invalid payload" },
+      { status: 400, headers: reqHeaders }
+    );
   }
   const { prompt, collectionId, previousDraft, refinement } = parsed.data;
-
-  // One id per user action: forwarded to /v1/recall and the writer model and
-  // echoed to the client, so every leg of a run correlates in the logs.
-  const requestId =
-    request.headers.get("x-request-id") ?? crypto.randomUUID();
 
   // v2 writes with the app's own model — say so up front instead of a stale
   // "not configured" 500 after the research phase burned recall calls. This is
