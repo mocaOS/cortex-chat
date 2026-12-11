@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Button, ErrorBanner, Table, Td, Th } from "@/components/admin/ui";
+import { Button, ErrorBanner, Select, Table, Td, Th } from "@/components/admin/ui";
 import { t } from "@/lib/i18n";
 import ConfirmModal from "./ConfirmModal";
 
@@ -11,6 +11,9 @@ interface BackendDocument {
   source?: string;
   collection_id?: string | null;
   status?: string;
+  // Cortex v2 Tier A–D enrichment state (tier_d | partial | embedded | basic | …).
+  enrichment_status?: string;
+  chunk_count?: number;
   processing_progress?: number;
   image_progress_current?: number;
   image_progress_total?: number;
@@ -46,6 +49,79 @@ function isDocProcessing(status?: string): boolean {
 function isDocCompleted(status?: string): boolean {
   const s = (status || "").toLowerCase();
   return s === "completed" || s === "complete" || s === "done" || s === "ready";
+}
+
+// Enrichment states that are settled enough to stop polling for. `partial` is
+// deliberately included: it means "Tier D covered what it could", not "a job is
+// still running", so polling on it would spin forever (reviewer note #7).
+const SETTLED_ENRICHMENT = new Set([
+  "tier_d",
+  "embedded",
+  "basic",
+  "skipped_low_signal",
+  "partial",
+]);
+
+/**
+ * True only while a document is genuinely mid-pipeline. v2 maps any
+ * non-terminal enrichment state to `status: "processing"` (including
+ * `partial`), so status alone is not safe for polling or action gating.
+ */
+function isActivelyProcessing(doc: BackendDocument): boolean {
+  const enrichment = (doc.enrichment_status || "").toLowerCase();
+  if (SETTLED_ENRICHMENT.has(enrichment)) return false;
+  if (
+    ["pending", "processing", "queued", "running", "in_progress", "enriching"].includes(
+      enrichment
+    )
+  ) {
+    return true;
+  }
+  // Legacy/v1 documents without a Tier state fall back to the lifecycle field.
+  return isDocProcessing(doc.status);
+}
+
+const ENRICHMENT_LABELS: Record<string, string> = {
+  tier_d: "Tier D",
+  embedded: "Embedded",
+  basic: "Basic",
+  partial: "Partial",
+  skipped_low_signal: "Low signal",
+  pending: "Enriching",
+  processing: "Enriching",
+  queued: "Enriching",
+  running: "Enriching",
+};
+
+function enrichmentTone(state: string): string {
+  switch (state) {
+    case "tier_d":
+    case "embedded":
+      return "var(--success)";
+    case "partial":
+      return "var(--warning)";
+    default:
+      return "var(--fg2)";
+  }
+}
+
+function EnrichmentChip({ status }: { status?: string }) {
+  if (!status) return null;
+  const key = status.toLowerCase();
+  const label = ENRICHMENT_LABELS[key] ?? status;
+  return (
+    <span
+      className="text-[10.5px] uppercase tracking-[0.08em] px-2 py-0.5 rounded-[var(--radius-sm)] inline-block"
+      title={`Cortex enrichment: ${status}`}
+      style={{
+        background: "var(--muted)",
+        color: enrichmentTone(key),
+        fontFamily: "var(--font-mono)",
+      }}
+    >
+      {label}
+    </span>
+  );
 }
 
 // A document can complete processing yet be silently broken — the backend
@@ -120,7 +196,7 @@ function StatusChip({ status }: { status?: string }) {
 }
 
 function DocStatusCell({ doc }: { doc: BackendDocument }) {
-  const processing = isDocProcessing(doc.status);
+  const processing = isActivelyProcessing(doc);
   const progress =
     typeof doc.processing_progress === "number"
       ? doc.processing_progress
@@ -130,6 +206,7 @@ function DocStatusCell({ doc }: { doc: BackendDocument }) {
     <div className="space-y-1.5 min-w-[140px]">
       <div className="flex flex-wrap gap-1">
         <StatusChip status={doc.status} />
+        <EnrichmentChip status={doc.enrichment_status} />
         {doc.content_status && (
           <NeutralChip
             label={
@@ -190,6 +267,7 @@ export default function DocumentsTab() {
   const [total, setTotal] = useState<number | null>(null);
   const [visibleLimit, setVisibleLimit] = useState(DOCS_PAGE_SIZE);
   const [collections, setCollections] = useState<Collection[]>([]);
+  const [selectedCollection, setSelectedCollection] = useState<string>("");
   const [pendingCount, setPendingCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -201,9 +279,12 @@ export default function DocumentsTab() {
   const load = useCallback(async () => {
     setError(null);
     try {
+      const scopeQuery = selectedCollection
+        ? `&collection_id=${encodeURIComponent(selectedCollection)}`
+        : "";
       const [d, c, s] = await Promise.all([
-        fetch(`/api/admin/library/documents?limit=${visibleLimit}`).then((x) =>
-          x.json()
+        fetch(`/api/admin/library/documents?limit=${visibleLimit}${scopeQuery}`).then(
+          (x) => x.json()
         ),
         fetch("/api/admin/library/collections").then((x) => x.json()),
         fetch("/api/admin/library/stats")
@@ -222,16 +303,17 @@ export default function DocumentsTab() {
     } finally {
       setLoading(false);
     }
-  }, [visibleLimit]);
+  }, [visibleLimit, selectedCollection]);
 
   useEffect(() => {
     load();
   }, [load]);
 
-  // Poll while any doc is mid-processing or the backend reports pending tasks.
+  // Poll while a doc is genuinely mid-processing or the backend reports
+  // pending tasks. `partial` documents are settled and never keep this alive.
   const pollingRef = useRef<number | null>(null);
   const anyProcessing =
-    docs.some((d) => isDocProcessing(d.status)) || pendingCount > 0;
+    docs.some((d) => isActivelyProcessing(d)) || pendingCount > 0;
 
   useEffect(() => {
     if (!anyProcessing) {
@@ -256,14 +338,24 @@ export default function DocumentsTab() {
   const collectionName = (id?: string | null) =>
     id ? collections.find((c) => c.id === id)?.name ?? id : "—";
 
+  // `upload://…` document ids must be encoded as a single path segment for the
+  // dynamic [id] route. The scope rides as a query param so delete/reprocess
+  // hit the document's real scope instead of the daemon default.
+  const docScopeParam = (doc: BackendDocument): string => {
+    const scope = doc.collection_id ?? (selectedCollection || undefined);
+    return scope ? `?collection_id=${encodeURIComponent(scope)}` : "";
+  };
+
+  const documentPath = (doc: BackendDocument): string =>
+    `/api/admin/library/documents/${encodeURIComponent(doc.id)}`;
+
   async function reprocess(doc: BackendDocument) {
     setBusyId(doc.id);
     setError(null);
     try {
-      const res = await fetch(
-        `/api/admin/library/documents/${doc.id}/reprocess`,
-        { method: "POST" }
-      );
+      const res = await fetch(`${documentPath(doc)}/reprocess${docScopeParam(doc)}`, {
+        method: "POST",
+      });
       const data = await res.json().catch(() => ({}));
       // 507 = backend disk-free guardrail (MIN_FREE_DISK_MB) refused the job.
       if (res.status === 507) throw new Error(t("serverStorageFull"));
@@ -283,7 +375,15 @@ export default function DocumentsTab() {
     try {
       const res = await fetch(
         "/api/admin/library/documents/process-pending",
-        { method: "POST" }
+        {
+          method: "POST",
+          ...(selectedCollection
+            ? {
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ collection_id: selectedCollection }),
+              }
+            : {}),
+        }
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || t("failedToLoad"));
@@ -298,10 +398,9 @@ export default function DocumentsTab() {
 
   async function confirmDelete() {
     if (!deleteTarget) return;
-    const res = await fetch(
-      `/api/admin/library/documents/${deleteTarget.id}`,
-      { method: "DELETE" }
-    );
+    const res = await fetch(`${documentPath(deleteTarget)}${docScopeParam(deleteTarget)}`, {
+      method: "DELETE",
+    });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || t("failedToDelete"));
     setDeleteTarget(null);
@@ -320,13 +419,32 @@ export default function DocumentsTab() {
         >
           {t("documentsDescription")}
         </p>
-        <Button
-          onClick={processPending}
-          disabled={pendingBusy || !!processPendingBlock}
-          title={processPendingBlock || undefined}
-        >
-          {pendingBusy ? t("processingPending") : t("processPending")}
-        </Button>
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="min-w-[12rem]">
+            <Select
+              label={t("collection")}
+              value={selectedCollection}
+              onChange={(e) => {
+                setSelectedCollection(e.target.value);
+                setVisibleLimit(DOCS_PAGE_SIZE);
+              }}
+            >
+              <option value="">{t("allCollections")}</option>
+              {collections.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </Select>
+          </div>
+          <Button
+            onClick={processPending}
+            disabled={pendingBusy || !!processPendingBlock}
+            title={processPendingBlock || undefined}
+          >
+            {pendingBusy ? t("processingPending") : t("processPending")}
+          </Button>
+        </div>
       </div>
 
       <ErrorBanner message={error} />
@@ -392,7 +510,7 @@ export default function DocumentsTab() {
               </tr>
             )}
             {docs.map((d) => {
-              const processing = isDocProcessing(d.status);
+              const processing = isActivelyProcessing(d);
               const blockMsg = processing ? t("blockedDocProcessing") : "";
               return (
                 <tr key={d.id}>

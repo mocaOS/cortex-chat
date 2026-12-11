@@ -22,6 +22,12 @@ It combines three search strategies — vector similarity, keyword matching, and
 
 Cortex Chat connects to any Cortex instance via its REST API and mints scoped per-group / per-user keys from a single admin-tier key you provide.
 
+### Cortex v2 architecture
+
+The app targets the **Cortex v2 daemon** (`mocaOS/cortex-app`, default port `8787`): every backend call rides the versioned `/v1/*` surface — recall (`/v1/recall`), ingest (`/v1/ingest/batch`), Tier A–D enrichment (`/v1/enrich`), scopes (`/v1/scopes`), documents (`/v1/documents`), graph stats (`/v1/graph`), keys (`/v1/keys`) and prune (`/v1/prune`). Scopes are ids with a mandatory `scope:` prefix; `api_keys.collection_ids` (`[]` = all) carries them, and both bare slugs and prefixed ids are accepted at the edges for backward compatibility.
+
+The v1-era integration (port `8000`, `/api/upload`, `/api/web-import`, crawl4ai, `/api/stats` shape) lives on the **`legacy`** branch and is no longer maintained on `main`.
+
 ## Features
 
 ### Chat
@@ -82,7 +88,7 @@ Cortex Chat connects to any Cortex instance via its REST API and mints scoped pe
 - **User & group management** — superadmin creates users at `/admin`, assigns each to exactly one group, and edits per-group collection scope
 - **Per-group read keys** — every chat request uses the group's `read`-scoped Cortex backend key, minted by the superadmin and stored AES-256-GCM encrypted at rest
 - **Per-user content roles** — selected users get a `manage`-scoped key for document upload at `/upload`; admin/superadmin upload via the env admin key
-- **Web Import** — content-role users can harvest web pages into a collection (paste URLs or Discover same-site links → crawled to markdown and ingested). A feature-gated toggle on `/upload`; **shown only when the Cortex backend has `ENABLE_WEB_CRAWL=true` and a reachable `CRAWL_SERVICE_URL`** (a [crawl4ai](https://github.com/unclecode/crawl4ai) service). Off by default — nothing to configure in this app; it auto-detects the backend flag via `GET /api/features`
+- **Web Import** — content-role users can harvest web pages into a collection (paste URLs or Discover same-site links → crawled to markdown and ingested through Cortex v2's `/v1/ingest/batch`). Crawling is in-process and SSRF-safe (`src/lib/backend/web-crawl.ts`): every host resolves once, the socket is pinned to the validated public IP, redirects are re-validated and response bytes are capped while streaming
 - **Login & usage analytics** — superadmin dashboard charts login activity and chat usage
 - **Cortex chat analytics** — admins define a `<cortexchatanalytics>` block in `/admin/settings` that is injected server-side into every backend request (after `$userEmail` / `$userName` substitution). Invisible in the chat UI; readable by backend agent skills for use cases like routing chat summaries to external systems
 
@@ -124,7 +130,10 @@ All configuration is server-side, read at runtime. The browser bundle contains z
 
 | Variable | Description | Default |
 |---|---|---|
-| `CORTEX_API_URL` | URL of your Cortex backend. The browser never calls the backend directly — all traffic goes through this app's server-side proxy. | `http://localhost:8000` |
+| `CORTEX_API_URL` | URL of your Cortex **v2** daemon (`cortex serve`, default port `8787`). The browser never calls the backend directly — all traffic goes through this app's server-side proxy. | `http://localhost:8787` |
+| `LLM_BASE_URL` | OpenAI-compatible chat-completions base URL used for the Soul Builder writer and the chat synthesis leg. | `https://api.venice.ai/api/v1` |
+| `LLM_API_KEY` | Bearer key for `LLM_BASE_URL`. Optional on a keyless LAN router; Venice requires one. | — |
+| `LLM_MODEL` | Writer/synthesis model id. | `deepseek-v4-1-flash-1017-uncensored` |
 | `BACKEND_ADMIN_API_KEY` | Admin-tier Cortex backend key. Used to mint per-group/per-user keys and list collections in the admin UI. | — |
 | `SUPERADMIN_EMAIL` | Bootstraps the `superadmin` user on every server start. | — |
 | `SUPERADMIN_PASSWORD` | Re-hashed (argon2id) on every boot, so rotating means editing env + restart. | — |
@@ -135,7 +144,9 @@ All configuration is server-side, read at runtime. The browser bundle contains z
 
 Further optional features (self-registration, SMTP email for password resets and approval notices, GlitchTip error tracking) are documented inline in [`.env.example`](.env.example).
 
-> **Personality generation** uses the Cortex backend's own primary model via its admin-gated `POST /api/llm/completions` — no separate LLM configuration. It requires a Cortex release that ships that endpoint; older backends show a clear message and everything else keeps working.
+> **Cortex v2 only.** This app talks to the Cortex v2 HTTP daemon (`/v1/*`, default port `8787`). The v1-era integration (port `8000`, `/api/upload`, `/api/web-import`, crawl4ai) is preserved on the `legacy` branch and is no longer maintained here.
+
+> **Personality generation** uses the writer model configured by `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` (Venice by default), streamed server-side. No model key ever reaches the browser.
 >
 > **Branding is DB-backed.** Accent color, logo, page title, description, and default language are managed at runtime by the superadmin at `/admin/settings` and stored in SQLite. Changing branding never requires a rebuild or a restart.
 >
@@ -201,7 +212,7 @@ docker run -d --name cortex-chat \
 - `--user "$(id -u):$(id -g)"` is **required** for the bind mount. The image runs as `nextjs` (uid 1001); your `./data` is owned by your host user, so without this override the container can't write and boot fails with `SQLITE_READONLY: attempt to write a readonly database`. (The named-volume examples above and Compose don't need it — Docker creates those volumes owned by the image user.)
 - `--env-file .env` loads runtime config. Use an unquoted `.env` (Docker's `--env-file` does **not** strip quotes or treat inline `#` as a comment, unlike dotenv).
 - The container listens on `3000` internally; `-p 3001:3000` exposes it on `http://localhost:3001`.
-- **`CORTEX_API_URL` must be reachable from inside the container.** `http://127.0.0.1:8000` / `localhost` resolves to the container itself, not your host — using it yields `502` (proxy logs show `ECONNREFUSED`). If your Cortex backend runs in Docker too, attach this container to the backend's network and address it by container name, e.g. add `--network cortex-app_default` and set `CORTEX_API_URL=http://cortex-backend:8000`. If the backend listens on the host, use `http://host.docker.internal:8000` with `--add-host=host.docker.internal:host-gateway`.
+- **`CORTEX_API_URL` must be reachable from inside the container.** `http://127.0.0.1:8787` / `localhost` resolves to the container itself, not your host — using it yields `502` (proxy logs show `ECONNREFUSED`). If your Cortex v2 daemon runs in Docker too, attach this container to the backend's network and address it by container name, e.g. add `--network cortex-app_default` and set `CORTEX_API_URL=http://cortex-backend:8787`. If the backend listens on the host, use `http://host.docker.internal:8787` with `--add-host=host.docker.internal:host-gateway`.
 
 To pick up edited env values, recreate the container (`docker rm -f cortex-chat` then re-run) — `docker restart` alone keeps the old environment.
 
@@ -254,8 +265,8 @@ Any platform that supports Dockerfile-based builds will work. Set the variables 
 ### Chat Flow
 
 1. User types a question and hits send (or presses Enter)
-2. The frontend sends a POST request to the local `/api/ask/stream` proxy, which forwards it to the backend with `Accept-Encoding: identity` to prevent gzip buffering of the SSE stream
-3. The backend streams SSE events: `sources` → `graph_context` → `content` tokens → `done`
+2. The frontend sends a POST request to the local `/api/ask/stream` proxy; the server calls Cortex v2 `/v1/recall` with the group's scoped read key, streams the answer from the configured `LLM_BASE_URL` writer, and relays SSE to the browser
+3. The stream carries `status` → `sources` → `retrieval_stats` → `content` tokens → `done`
 4. In Deep Research mode, additional events appear before content: `thinking` steps (displayed live in an auto-expanding panel), `sub_questions`, `retrieval` progress, and `retrieval_stats`
 5. Citations in the answer (`[src_1]`, `[src_2]`, etc.) are rendered as interactive badges that open the source modal
 
@@ -309,7 +320,7 @@ The **superadmin is excluded from SSO entirely** — it stays env-managed so bre
 
 #### Collection scoping
 
-`api_keys.collection_ids` is a JSON array; `[]` means "all collections" (matches the Cortex backend convention). The backend filters reads by the key's scope automatically, so the in-UI collection dropdown only ever shows collections the user's group is actually allowed to see.
+`api_keys.collection_ids` is a JSON array; `[]` means "all collections". v2 scope ids carry a mandatory `scope:` prefix (`scope:team-docs`); this app stores the prefixed form and accepts bare slugs at its edges, so both match. The backend filters reads by the key's scope automatically, so the in-UI collection dropdown only ever shows collections the user's group is actually allowed to see.
 
 #### Switching backends
 

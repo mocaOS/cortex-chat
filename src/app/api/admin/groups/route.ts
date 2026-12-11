@@ -6,9 +6,29 @@ import { apiKeys, groups, users } from "@/lib/db/schema";
 import { requireAdmin } from "@/lib/auth/session";
 import { newId } from "@/lib/auth/crypto";
 import { encryptSecret } from "@/lib/auth/crypto";
-import { createBackendKey } from "@/lib/backend";
+import { createBackendKey, ensureScopePrefix } from "@/lib/backend";
 
 export const dynamic = "force-dynamic";
+
+/**
+ * Canonicalise collection ids to Cortex v2 `scope:<slug>` form. The admin UI's
+ * collection list already returns prefixed ids, but older rows/inputs may hold
+ * bare slugs; normalising on write keeps local storage and the minted key
+ * scopes identical. The `*` wildcard is preserved verbatim.
+ */
+export function normalizeCollectionIds(ids: string[]): string[] {
+  return ids.map((id) => (id.trim() === "*" ? "*" : ensureScopePrefix(id)));
+}
+
+/** Mint the group's read key. Exported so the key contract is testable. */
+export function mintGroupKey(name: string, collectionIds: string[]) {
+  return createBackendKey({
+    permission: "read",
+    collection_ids: normalizeCollectionIds(collectionIds),
+    label: `group:${name}`,
+    name: `cortex-chat group:${name}`,
+  });
+}
 
 export async function GET() {
   try {
@@ -57,7 +77,8 @@ export async function POST(request: Request) {
   if (!parsed.success) {
     return NextResponse.json({ error: "Invalid payload" }, { status: 400 });
   }
-  const { name, description = "", collectionIds } = parsed.data;
+  const { name, description = "", collectionIds: rawCollectionIds } = parsed.data;
+  const collectionIds = normalizeCollectionIds(rawCollectionIds);
 
   if (db.select().from(groups).where(eq(groups.name, name)).get()) {
     return NextResponse.json(
@@ -68,12 +89,7 @@ export async function POST(request: Request) {
 
   let backendKey;
   try {
-    backendKey = await createBackendKey({
-      permission: "read",
-      collection_ids: collectionIds,
-      label: `group:${name}`,
-      name: `cortex-chat group:${name}`,
-    });
+    backendKey = await mintGroupKey(name, collectionIds);
   } catch (err) {
     return NextResponse.json(
       {

@@ -16,28 +16,53 @@ Frontend never sees backend keys. All keys are stored **encrypted at rest** in S
 
 | Key | Permission | Stored where | Used for |
 |-----|------------|--------------|----------|
-| `BACKEND_ADMIN_API_KEY` (env) | `admin` | env only | Superadmin operations: mint per-group/per-user keys via `POST /api/admin/keys`, list collections for the group editor |
+| `BACKEND_ADMIN_API_KEY` (env) | `admin` | env only | Superadmin operations: mint per-group/per-user keys via `POST /v1/keys`, list scopes for the group editor |
 | Group chat key | `read`, scoped to collections | `api_keys`, referenced by `groups.chat_key_id` | Every `/api/ask*` and `/api/search*` request from a user in that group |
-| User content key | `manage`, scoped to collections | `api_keys`, referenced by `users.content_key_id` | `/api/me/upload` — only users granted a content role can upload documents |
+| User content key | `manage`, scoped to collections | `api_keys`, referenced by `users.content_key_id` | `/api/me/upload` and `/api/me/web-import` — only users granted a content role can add documents |
 
-**Collection scoping** — `api_keys.collection_ids` is a JSON array; `[]` means all collections (matches the Cortex backend convention). The backend automatically filters reads by the key's scope, so the chat dropdown will only show collections the user's group can access.
+## Cortex v2 API contract (`/v1/*`)
+
+`src/lib/backend/index.ts` is the single typed client. Every call sends `X-API-Key` (admin env key by default, or the caller's narrower key) and a fresh `X-Request-ID`; errors surface as `BackendError` with the upstream status and an optional `code`, so routes keep their existing HTTP contract.
+
+| App concern | Cortex v2 endpoint | Notes |
+|---|---|---|
+| Health | `GET /health` | Loopback-unauthenticated; powers `/api/admin/library/stats` capabilities |
+| Collections | `GET /v1/scopes/stats`, `POST /v1/scopes`, `PATCH /v1/scopes/{id}` | Scope ids are `scope:`-prefixed; `ensureScopePrefix` keeps old bare slugs working |
+| Delete collection | `DELETE /v1/documents` per document | v2 has no scope delete (provenance); retract every chunk instead |
+| Documents | `GET /v1/documents?scope=&limit=&offset=&q=&enrichment=` | Returns `sourceUri`, `enrichmentStatus` (Tier A–D), chunk counters |
+| Delete / reprocess | `DELETE /v1/documents`, `POST /v1/enrich` | Always pass `scope` so team-scope documents are found |
+| Upload | `POST /v1/ingest/batch` (`{scopeId, chunk:true, files}`) | Base64 payload; **20 MB per-file cap** |
+| Web import | same `POST /v1/ingest/batch` | Crawl happens here; one Markdown file per page |
+| Tasks | `GET /v1/ingest/status`, `/v1/ingest/jobs`, `/v1/enrich/status`, `/v1/reembed/status` | Normalised to the v1 `BackendTask` shape for the existing UI |
+| Graph | `GET /v1/graph?mode=stats`, `POST /v1/enrich`, `POST /v1/prune` | v2 folds relationship/community work into the Tier D enrichment pass |
+| Keys | `GET/POST/PATCH/DELETE /v1/keys` | `manage` maps to the `ingest` role; scope tokens are normalised (except `*`) |
+
+**Scope propagation is mandatory.** v2 falls back to the daemon's default scope when none is named, so every admin action that names a collection (`collection_id`) or scope (`scope`) must forward it to the daemon (`ensureScopePrefix`). The documents list without a filter fans out across all scopes — otherwise team scopes would be hidden behind `scope:private`.
+
+**Collection scoping** — `api_keys.collection_ids` is a JSON array; `[]` means all collections. Values are stored in `scope:`-prefixed form; upload/import allowlists match both bare and prefixed forms so keys minted before the v2 upgrade keep working. The backend automatically filters reads by the key's scope, so the chat dropdown will only show collections the user's group can access.
 
 **The generic proxy is allowlisted**: only the specific backend endpoints the chat UI needs may be proxied under the group read-key (`/api/collections`, `/api/features`, `/api/tasks/{id}`, `/api/documents/{id}/content`, `POST /api/ask` in `src/app/api/proxy/[...path]/route.ts`). Add a rule when the UI needs a new endpoint — do not widen to a catch-all.
 
-## Upload flow — "no extraction in UI"
+## Upload flow — v2 ingest batch, "no extraction in UI"
 
-`POST /api/upload` on the Cortex backend takes a `start_processing` query param that **defaults to `false`** (bulk-upload flow: park files as pending, process later via `POST /api/documents/process-pending`). Our `/api/me/upload` route passes `start_processing=true` explicitly so extraction kicks off in the background per file — without it, user uploads would sit pending until an admin runs process-pending. We honor the "never start extraction" UX requirement by **confirming upload as soon as the HTTP response lands** and **never surfacing extraction progress** in this UI. Extraction still runs asynchronously in Cortex; it's simply not this app's concern.
+`POST /api/me/upload` no longer proxies a multipart form to the v1 `/api/upload?start_processing=true` endpoint. It reads the uploaded file, base64-encodes it, and calls Cortex v2's `POST /v1/ingest/batch` with `{ scopeId, chunk: true, files: [{ name, contentBase64 }] }` using the caller's **content key** (`getUserContentKey`) — never the admin key for non-admins.
 
-**Multi-file:** the backend accepts one file per multipart request, so `UploadTab` uploads a multi-selection sequentially (one request per file, per-file status list, batch summary toast). A 429 or 507 aborts the rest of the batch (marked "skipped"); other per-file errors (unsupported type, 409 duplicate) don't stop the batch. Re-submitting after a partial failure skips files already marked done. The `accept` list mirrors the backend's `allowed_extensions` (`backend/app/config.py` in cortex-app) — includes `.epub`.
+- **Scope enforcement.** The content key's `collection_ids` allowlist is checked against the submitted `collection_id`, matching both bare slugs and `scope:`-prefixed ids (empty allowlist = all). A mismatch is a 403.
+- **Size ceilings.** `MAX_UPLOAD_BYTES` (200 MB, mirrored in `next.config.ts`) is the app/proxy cap; Cortex v2 additionally rejects single files above **20 MB**. Both are preflighted with a 413 and a message naming the exact limit. Upstream 413/429/507 responses are mapped to friendly, correlated errors (never a bare body leak).
+- **Response.** `{ ok, filename, collectionId, jobId }` — the original fields plus the v2 ingest job id. `X-Request-ID` is minted-or-reused and echoed.
+- **Processing.** Once `ingestFilesBatch` returns a `jobId`, the route fires a targeted `POST /v1/enrich` for the uploaded `sourceUri`/scope **fire-and-forget** — a queued or failed enrichment can never fail the upload response. The UX contract is unchanged: confirm upload as soon as HTTP lands, never surface extraction progress.
+- **Usage logging.** Every attempt writes a `usage_events` row (`kind: "upload"`) with filename/size/status/jobId. The write is best-effort telemetry and cannot fail an accepted upload.
 
-## Web Import (MDHarvest / crawl4ai)
+**Multi-file:** `UploadTab` still uploads a multi-selection sequentially (one request per file, per-file status list, batch summary toast). A 413/429/507 aborts the rest of the batch (marked "skipped"); other per-file errors don't stop the batch. Re-submitting after a partial failure skips files already marked done. The `accept` list mirrors Cortex v2's supported extractors — includes `.epub`.
 
-A second content-add path on the `/upload` surface, alongside file upload: paste URLs (or use **Discover links** to crawl a page for same-site links), pick a content filter (Readable / Full page / Relevance-ranked), and harvest the pages into a collection as markdown. UI is a feature-gated mode toggle inside `UploadTab` (`WebImportForm.tsx`); same content-role gating as upload.
+## Web Import — in-process SSRF-safe crawler
 
-- **Feature gate.** Backend exposes `GET /api/features` → `{enable_web_crawl}` (true only when `ENABLE_WEB_CRAWL` **and** a `CRAWL_SERVICE_URL` are set). `UploadTab` reads it via the generic proxy (`/api/proxy/api/features`) and hides the toggle when off, so the feature is invisible unless the backend is wired to a crawl4ai service.
-- **Permission split.** Submit + discover are `MANAGE` actions → ride the **user content key** via dedicated routes (`/api/me/web-import`, `/api/me/web-import/discover`), with the same collection-scope enforcement as upload. Progress polling + the feature flag are `READ` → ride the **group chat key** through the generic proxy. (Content keys are minted `manage`-only and would 403 on the READ-gated `/api/tasks/{id}` and `/api/features`.)
-- **Async, but progress IS shown.** Unlike file upload, Web Import is a backend task (`POST /api/web-import` → `{task_id}`); the UI polls `GET /api/proxy/api/tasks/{task_id}` (~1.5s) for a progress bar and a final "imported N of M" summary. This is crawl/import progress, not document extraction progress — the "no extraction in UI" rule still holds for the subsequent ingestion.
-- **Task records survive backend restarts** — polling may return `failed` ("interrupted by server restart") instead of 404; `WebImportForm`'s poller handles `failed` — no 404 special-casing needed.
+A second content-add path on the `/upload` surface, alongside file upload: paste URLs (or use **Discover links** to find same-site links), and harvest the pages into a collection as Markdown. UI is a mode toggle inside `UploadTab` (`WebImportForm.tsx`); same content-role gating as upload. Cortex v2 has no crawl service, so crawling happens in `src/lib/backend/web-crawl.ts` and ingestion reuses `POST /v1/ingest/batch`.
+
+- **SSRF safety.** Each URL resolves through DNS **once**; the socket is pinned to that validated public address (custom `lookup`), so DNS rebinding cannot swap in a private IP. IPv4, IPv4-mapped/compatible IPv6, NAT64 and 6to4 forms are checked against an explicit private/reserved `BlockList`; every redirect hop is re-validated; response bytes are capped while streaming (500 KB/page) and HTML comments are stripped before link extraction or Markdown conversion.
+- **Permission split.** Submit + discover are `MANAGE` actions → ride the **user content key** via dedicated routes (`/api/me/web-import`, `/api/me/web-import/discover`), with the same collection-scope enforcement as upload (bare and `scope:` ids). Progress polling stays `READ` through the generic proxy.
+- **Discover** (`discoverLinks`) returns same-site http(s) links (deduped, assets skipped, max 50) mapped to `{ source_url, domain, links: [{ url, title }] }` — the shape `WebImportForm` renders.
+- **Import** (`crawlWebPages`) fetches each submitted URL, converts HTML to Markdown, ingests one document via `ingestFilesBatch` under the requested scope and triggers targeted enrichment. The route returns `{ task_id, accepted_urls, message }` (+ `job_ids`), where `task_id` is the first ingest job id so the existing ~1.5 s poller (`GET /api/proxy/api/tasks/{task_id}`) works unchanged.
 - Logged as a `usage_events` row with `kind: "upload"`, `metadata.source: "web-import"` (no schema change).
 
 ## Cortex chat analytics

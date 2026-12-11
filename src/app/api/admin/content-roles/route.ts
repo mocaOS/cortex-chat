@@ -5,9 +5,24 @@ import { db } from "@/lib/db/client";
 import { apiKeys, users } from "@/lib/db/schema";
 import { requireAdmin } from "@/lib/auth/session";
 import { encryptSecret, newId } from "@/lib/auth/crypto";
-import { createBackendKey, deleteBackendKey } from "@/lib/backend";
+import { createBackendKey, deleteBackendKey, ensureScopePrefix } from "@/lib/backend";
 
 export const dynamic = "force-dynamic";
+
+/** Canonicalise to Cortex v2 `scope:<slug>` ids; `*` wildcard preserved. */
+export function normalizeContentScopes(ids: string[]): string[] {
+  return ids.map((id) => (id.trim() === "*" ? "*" : ensureScopePrefix(id)));
+}
+
+/** Mint a user's manage-tier content key. Exported for contract tests. */
+export function mintContentKey(email: string, collectionIds: string[]) {
+  return createBackendKey({
+    permission: "manage",
+    collection_ids: normalizeContentScopes(collectionIds),
+    label: `content-role:${email}`,
+    name: `cortex-chat content:${email}`,
+  });
+}
 
 // A "content role" is the combination of users.content_key_id + its api_keys row.
 // List: all users who currently have a content key assigned.
@@ -58,7 +73,8 @@ export async function POST(request: Request) {
   if (!parsed.success) {
     return NextResponse.json({ error: "Invalid payload" }, { status: 400 });
   }
-  const { userId, collectionIds } = parsed.data;
+  const { userId } = parsed.data;
+  const collectionIds = normalizeContentScopes(parsed.data.collectionIds);
 
   const user = db.select().from(users).where(eq(users.id, userId)).get();
   if (!user) return NextResponse.json({ error: "User not found" }, { status: 404 });
@@ -72,12 +88,7 @@ export async function POST(request: Request) {
   // Mint a new backend key (permission=manage).
   let backendKey;
   try {
-    backendKey = await createBackendKey({
-      permission: "manage",
-      collection_ids: collectionIds,
-      label: `content-role:${user.email}`,
-      name: `cortex-chat content:${user.email}`,
-    });
+    backendKey = await mintContentKey(user.email, collectionIds);
   } catch (err) {
     return NextResponse.json(
       {

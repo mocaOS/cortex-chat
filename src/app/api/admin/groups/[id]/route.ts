@@ -4,10 +4,8 @@ import { z } from "zod";
 import { db } from "@/lib/db/client";
 import { apiKeys, groups } from "@/lib/db/schema";
 import { requireAdmin } from "@/lib/auth/session";
-import {
-  deleteBackendKey,
-  updateBackendKey,
-} from "@/lib/backend";
+import { deleteBackendKey, updateBackendKey } from "@/lib/backend";
+import { normalizeCollectionIds } from "../route";
 
 export const dynamic = "force-dynamic";
 
@@ -37,8 +35,13 @@ export async function PATCH(request: Request, ctx: Ctx) {
     return NextResponse.json({ error: "Invalid payload" }, { status: 400 });
   }
 
+  const collectionIds =
+    parsed.data.collectionIds !== undefined
+      ? normalizeCollectionIds(parsed.data.collectionIds)
+      : undefined;
+
   // Collection-scope change → update the upstream key via PATCH.
-  if (parsed.data.collectionIds && group.chatKeyId) {
+  if (collectionIds && group.chatKeyId) {
     const key = db
       .select()
       .from(apiKeys)
@@ -47,7 +50,7 @@ export async function PATCH(request: Request, ctx: Ctx) {
     if (key) {
       try {
         await updateBackendKey(key.backendKeyId, {
-          collection_ids: parsed.data.collectionIds,
+          collection_ids: collectionIds,
         });
       } catch (err) {
         return NextResponse.json(
@@ -61,9 +64,7 @@ export async function PATCH(request: Request, ctx: Ctx) {
         );
       }
       db.update(apiKeys)
-        .set({
-          collectionIds: JSON.stringify(parsed.data.collectionIds),
-        })
+        .set({ collectionIds: JSON.stringify(collectionIds) })
         .where(eq(apiKeys.id, key.id))
         .run();
     }
@@ -77,7 +78,7 @@ export async function PATCH(request: Request, ctx: Ctx) {
     patch.description = parsed.data.description;
   db.update(groups).set(patch).where(eq(groups.id, id)).run();
 
-  return NextResponse.json({ ok: true });
+  return NextResponse.json({ ok: true, ...(collectionIds ? { collectionIds } : {}) });
 }
 
 export async function DELETE(_: Request, ctx: Ctx) {

@@ -9,6 +9,10 @@ import WebImportForm from "./WebImportForm";
 
 type Mode = "file" | "web";
 
+// Cortex v2's ingest daemon rejects single files larger than 20 MB. Keep the
+// client preflight in sync so the user gets the reason before the request.
+const CORTEX_V2_MAX_FILE_BYTES = 20 * 1024 * 1024;
+
 function formatMaxBytes(bytes: number): string {
   return `${Math.round(bytes / (1024 * 1024))} MB`;
 }
@@ -114,11 +118,13 @@ export default function UploadTab() {
         continue;
       }
 
-      if (file.size > cfg.maxUploadBytes) {
+      if (file.size > Math.min(cfg.maxUploadBytes, CORTEX_V2_MAX_FILE_BYTES)) {
         setItemStatus(
           i,
           "error",
-          t("fileTooLarge", { max: formatMaxBytes(cfg.maxUploadBytes) })
+          t("fileTooLarge", {
+            max: formatMaxBytes(Math.min(cfg.maxUploadBytes, CORTEX_V2_MAX_FILE_BYTES)),
+          })
         );
         continue;
       }
@@ -151,6 +157,16 @@ export default function UploadTab() {
           // Backend disk-free guardrail (MIN_FREE_DISK_MB) refused the upload.
           stopReason = t("serverStorageFull");
           setItemStatus(i, "error", stopReason);
+          continue;
+        }
+        if (res.status === 413) {
+          // Cortex v2's 20 MB per-file ceiling (or a proxy body cap).
+          const message =
+            typeof data.error === "string" && data.error
+              ? data.error
+              : t("uploadFailed");
+          stopReason = message;
+          setItemStatus(i, "error", message);
           continue;
         }
         if (!res.ok) throw new Error(data.error || t("uploadFailed"));
