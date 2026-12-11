@@ -3,7 +3,7 @@ import { z } from "zod";
 import { getAuth } from "@/lib/auth/session";
 import { forbidDemo } from "@/lib/auth/demo-guard";
 import { getGroupChatKey } from "@/lib/auth/backend-key";
-import { getBackendUrl } from "@/lib/backend";
+import { recallCortex, type CortexRecallItem } from "@/lib/backend";
 import { db } from "@/lib/db/client";
 import { usageEvents } from "@/lib/db/schema";
 import { newId } from "@/lib/auth/crypto";
@@ -19,15 +19,14 @@ import {
   getPersonalityLlmConfig,
   streamChatCompletion,
 } from "@/lib/personality-llm";
-import { isRefusalText } from "@/lib/answer-flags";
 
 export const dynamic = "force-dynamic";
 
-// Soul Builder, soulweaver architecture: Cortex answers BENIGN research
-// questions (each visible as a step in the client's log), then the SOUL.md
-// is written via the backend's admin-gated /api/llm/completions with the
-// findings inlined. Sending the author meta-prompt as a Cortex ask query
-// would trip the backend's prompt-injection defense — never do that.
+// Soul Builder, soulweaver architecture: Cortex v2 is RESEARCH ONLY (grounded
+// evidence + beliefs from /v1/recall, each visible as a step in the client's
+// log), then the SOUL.md is written with the excerpts inlined by the app's
+// OpenAI-compatible writer. Sending the author meta-prompt as a Cortex ask
+// query would trip the daemon's prompt-injection defense — never do that.
 const Body = z.object({
   prompt: z.string().min(1).max(4000),
   collectionId: z.string().min(1).nullable().optional(),
@@ -36,77 +35,44 @@ const Body = z.object({
   refinement: z.string().max(2000).optional(),
 });
 
-const ASK_TIMEOUT_MS = 90_000;
-const SEARCH_TIMEOUT_MS = 20_000;
-// The writer is one long completion; the backend keeps ITS leg alive with
-// `: ping` comments, but nothing reaches the browser until the first token —
-// so the route emits its own keepalives (below) and bounds the wait.
+// One recall reaches the daemon (scope filtering + reranking happen there);
+// its own transport timeout is 60s, matching the previous ask budget.
 const WRITER_TIMEOUT_MS = 5 * 60_000;
 const KEEPALIVE_MS = 10_000;
+const RECALL_K = 12;
+const MAX_SNIPPETS = 24;
+
+/** Flat, single-line excerpt suitable for the writer's findings block. */
+function excerpt(item: CortexRecallItem): string {
+  const text = (item.content ?? item.statement ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (text.length < 24) return "";
+  return text.slice(0, 600);
+}
 
 /**
- * Research ask via the STREAMING endpoint, assembled into a plain answer.
- * Deliberately not the non-stream POST /api/ask: that path buffers the whole
- * run (28s gateway deadline) and is the less-exercised code path — streaming
- * is what chat itself uses on every deployment. Returns at the `done` frame.
- * No `conversation_memory` is sent: these are one-shot questions, and the blob
- * would only buy a discarded post-answer compaction call per question.
- * `refused` mirrors the backend's flag (2026-09-03+; canned-text fallback for
- * older backends) so a safety-filter deflection never becomes a finding.
+ * A research question is answered by the evidence itself: the top distinct
+ * passages, quoted with their source, in recall order. No second LLM call, so
+ * the writer stays the only model call in the run.
  */
-async function askViaStream(
-  apiUrl: string,
-  headers: Record<string, string>,
-  body: Record<string, unknown>,
-  signal: AbortSignal
-): Promise<{ answer: string; refused: boolean }> {
-  const res = await fetch(`${apiUrl}/api/ask/stream`, {
-    method: "POST",
-    headers: { ...headers, "Accept-Encoding": "identity" },
-    body: JSON.stringify({
-      ...body,
-      use_agentic: false,
-      conversation_history: [],
-    }),
-    signal,
-  });
-  if (!res.ok || !res.body) {
-    throw new Error(`HTTP ${res.status}`);
+function digestAnswer(
+  items: CortexRecallItem[],
+  snippets: string[]
+): string {
+  const seen = new Set<string>();
+  const lines: string[] = [];
+  for (const item of items) {
+    if (lines.length >= 4) break;
+    const text = excerpt(item);
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    const source =
+      item.sourceUri ?? item.source_uri ?? item.metadata?.filename ?? item.id;
+    lines.push(`- [${String(source)}] ${text}`);
   }
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let answer = "";
-  let refused = false;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data: ")) continue;
-        try {
-          const data = JSON.parse(trimmed.slice(6));
-          if (typeof data.content === "string") answer += data.content;
-          if (data.refused === true) refused = true;
-          if (typeof data.error === "string") throw new Error(data.error);
-          if (data.done) {
-            return { answer, refused: refused || isRefusalText(answer) };
-          }
-        } catch (err) {
-          if (err instanceof Error && !(err instanceof SyntaxError)) throw err;
-        }
-      }
-    }
-  } finally {
-    try {
-      await reader.cancel();
-    } catch {}
-  }
-  return { answer, refused: refused || isRefusalText(answer) };
+  if (lines.length === 0) return snippets.slice(0, 3).map((s) => `- ${s}`).join("\n");
+  return lines.join("\n");
 }
 
 export async function POST(request: Request) {
@@ -114,8 +80,8 @@ export async function POST(request: Request) {
   if (!ctx) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
-  // Shared demo account: each run fires a batch of backend searches plus an
-  // admin-LLM completion — an unmetered cost sink on a public instance.
+  // Shared demo account: each run fires a batch of recalls plus a writer
+  // completion — an unmetered cost sink on a public instance.
   const blocked = forbidDemo(ctx.user);
   if (blocked) return blocked;
   const resolved = getGroupChatKey(ctx.user);
@@ -132,6 +98,26 @@ export async function POST(request: Request) {
   }
   const { prompt, collectionId, previousDraft, refinement } = parsed.data;
 
+  // One id per user action: forwarded to /v1/recall and the writer model and
+  // echoed to the client, so every leg of a run correlates in the logs.
+  const requestId =
+    request.headers.get("x-request-id") ?? crypto.randomUUID();
+
+  // v2 writes with the app's own model — say so up front instead of a stale
+  // "not configured" 500 after the research phase burned recall calls.
+  const llm = getPersonalityLlmConfig();
+  if (!llm) {
+    return NextResponse.json(
+      {
+        error:
+          "Soul generation requires LLM_API_KEY (or a local LLM_BASE_URL)",
+        detail:
+          "Set LLM_API_KEY for Venice, or point LLM_BASE_URL at a keyless OpenAI-compatible server.",
+      },
+      { status: 503, headers: { "X-Request-ID": requestId } }
+    );
+  }
+
   db.insert(usageEvents)
     .values({
       id: newId(),
@@ -142,20 +128,6 @@ export async function POST(request: Request) {
     })
     .run();
 
-  const llm = getPersonalityLlmConfig();
-  if (!llm) {
-    // Unreachable in practice — BACKEND_ADMIN_API_KEY is validated at boot.
-    return NextResponse.json(
-      { error: "Personality generation is not configured" },
-      { status: 500 }
-    );
-  }
-
-  const apiUrl = getBackendUrl();
-  const headers = {
-    "Content-Type": "application/json",
-    "X-API-Key": resolved.apiKey,
-  };
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream<Uint8Array>({
@@ -167,7 +139,7 @@ export async function POST(request: Request) {
         emit({ status: { stage: "researching", message } });
       // SSE comment lines during silent windows (the client parser only acts
       // on `data:` lines) so reverse proxies don't idle-timeout the browser
-      // leg while a research ask or the writer completion is in flight.
+      // leg while a recall or the writer completion is in flight.
       let closed = false;
       const keepalive = setInterval(() => {
         if (closed) return;
@@ -178,74 +150,76 @@ export async function POST(request: Request) {
         }
       }, KEEPALIVE_MS);
 
+      const findings: ResearchFindings = { answers: [], snippets: [] };
+      const seenSnippets = new Set<string>();
+      const addSnippet = (text: string) => {
+        if (!text || seenSnippets.has(text) || findings.snippets.length >= MAX_SNIPPETS) {
+          return;
+        }
+        seenSnippets.add(text);
+        findings.snippets.push(text);
+      };
+
+      // Grounded recall against the caller's group read key — scoped to the
+      // chosen collection when the builder is narrowed to one.
+      const recall = (query: string) =>
+        recallCortex(
+          {
+            query,
+            scopeId: collectionId ?? undefined,
+            k: RECALL_K,
+            rerank: true,
+            requestId,
+          },
+          resolved.apiKey
+        );
+
       try {
         const isRevision = !!(previousDraft && refinement);
-        const findings: ResearchFindings = { answers: [], snippets: [] };
 
         // ---- Phase 1: research (skipped on revisions — the draft already
         // carries the grounded specifics).
         if (!isRevision) {
           status("Researching the knowledge base…");
 
+          const searched = new Set<string>();
           for (const query of buildResearchSearchQueries(prompt)) {
-            if (request.signal.aborted) return controller.close();
+            if (request.signal.aborted) return;
+            if (searched.has(query)) continue;
+            searched.add(query);
             think(`Searching: "${query}"`);
             try {
-              const res = await fetch(`${apiUrl}/api/search`, {
-                method: "POST",
-                headers,
-                body: JSON.stringify({
-                  query,
-                  limit: 6,
-                  search_type: "hybrid",
-                  ...(collectionId ? { collection_id: collectionId } : {}),
-                }),
-                signal: AbortSignal.any([
-                  request.signal,
-                  AbortSignal.timeout(SEARCH_TIMEOUT_MS),
-                ]),
-              });
-              const data = await res.json().catch(() => null);
-              const results: { content?: string }[] = data?.results ?? [];
-              for (const r of results.slice(0, 6)) {
-                if (r.content) findings.snippets.push(r.content);
-              }
-              think(`Found ${results.length} matching passages`);
-            } catch {
-              think("Search failed — continuing");
+              const res = await recall(query);
+              const items = Array.isArray(res.items) ? res.items : [];
+              for (const item of items) addSnippet(excerpt(item));
+              think(`Found ${items.length} matching passages`);
+            } catch (err) {
+              think(
+                `Search failed (${err instanceof Error ? err.message : "failed"}) — continuing`
+              );
             }
           }
 
           for (const question of buildResearchQuestions(prompt)) {
-            if (request.signal.aborted) return controller.close();
-            think(`Asking Cortex: ${question}`);
+            if (request.signal.aborted) return;
+            if (searched.has(question)) continue;
+            searched.add(question);
+            think(`Recalling evidence for: ${question}`);
             try {
-              const { answer, refused } = await askViaStream(
-                apiUrl,
-                headers,
-                {
-                  question,
-                  use_graph: true,
-                  use_reranking: true,
-                  ...(collectionId ? { collection_id: collectionId } : {}),
-                },
-                AbortSignal.any([
-                  request.signal,
-                  AbortSignal.timeout(ASK_TIMEOUT_MS),
-                ])
-              );
-              if (!refused && isUsableAnswer(answer)) {
+              const res = await recall(question);
+              const items = Array.isArray(res.items) ? res.items : [];
+              for (const item of items) addSnippet(excerpt(item));
+              const answer = digestAnswer(items, findings.snippets);
+              if (isUsableAnswer(answer)) {
                 findings.answers.push({ question, answer });
-                think(`Answer: ${answer.replace(/\s+/g, " ").slice(0, 140)}…`);
-              } else {
-                // An empty/refused answer is a finding of its own — but say
-                // WHAT came back so the trail is never a mystery.
                 think(
-                  refused
-                    ? "Cortex declined this question (safety filter) — skipping"
-                    : answer.trim()
-                      ? `Answer not usable ("${answer.replace(/\s+/g, " ").slice(0, 80)}…") — skipping`
-                      : "No answer for this question — skipping"
+                  `Grounded ${items.length} passages for this question`
+                );
+              } else {
+                think(
+                  items.length > 0
+                    ? "Passages were too thin to ground this question — skipping"
+                    : "No grounded passages for this question — skipping"
                 );
               }
             } catch (err) {
@@ -256,25 +230,25 @@ export async function POST(request: Request) {
           }
 
           think(
-            `Research complete: ${findings.answers.length} answers, ${findings.snippets.length} passages`
+            `Research complete: ${findings.answers.length} questions grounded, ${findings.snippets.length} excerpts`
           );
         }
 
-        // ---- Phase 2: write via the backend's primary model.
-        if (request.signal.aborted) return controller.close();
+        // ---- Phase 2: write with the app's OpenAI-compatible model.
+        if (request.signal.aborted) return;
         think(
           isRevision
             ? "Revising the SOUL.md…"
-            : `Writing the SOUL.md from ${findings.answers.length} answers and ${findings.snippets.length} passages…`
+            : `Writing the SOUL.md from ${findings.answers.length} grounded questions and ${findings.snippets.length} excerpts…`
         );
         emit({ status: { stage: "generating", message: "Writing the SOUL.md…" } });
         const messages = isRevision
           ? buildRevisionMessages(prompt, previousDraft!, refinement!)
           : buildWriterMessages(prompt, findings);
 
-        // Hidden reasoning (if the backend's reasoning mode lets it through)
-        // is surfaced as a throttled status line — the user sees the model
-        // working instead of a frozen "Writing…" while the thought streams.
+        // Hidden reasoning (when the model streams it) is surfaced as a
+        // throttled status line — the user sees the model working instead of
+        // a frozen "Writing…".
         let reasoningChars = 0;
         let lastReasoningStatus = 0;
         const stats = await streamChatCompletion(
@@ -308,8 +282,8 @@ export async function POST(request: Request) {
           // that returned an empty choice, would otherwise look "stuck".
           const why =
             stats.reasoningChars > 0
-              ? `the model spent its whole token budget on hidden reasoning (~${Math.round(stats.reasoningChars / 4)} tokens${stats.finishReason ? `, finish_reason=${stats.finishReason}` : ""}). Set DEFAULT_REASONING_MODE=off on the Cortex backend or pick a non-thinking model.`
-              : `the model returned no text${stats.finishReason ? ` (finish_reason=${stats.finishReason})` : ""}. Check the Cortex backend's LLM configuration and try again.`;
+              ? `the model spent its whole token budget on hidden reasoning (~${Math.round(stats.reasoningChars / 4)} tokens${stats.finishReason ? `, finish_reason=${stats.finishReason}` : ""}). Use a non-thinking model or raise its token budget.`
+              : `the model returned no text${stats.finishReason ? ` (finish_reason=${stats.finishReason})` : ""}. Check the LLM configuration and try again.`;
           throw new Error(`empty answer — ${why}`);
         }
 
@@ -321,7 +295,7 @@ export async function POST(request: Request) {
             (err.name === "TimeoutError" || err.name === "AbortError");
           emit({
             error: timedOut
-              ? `Generation failed: the model did not finish writing within ${WRITER_TIMEOUT_MS / 60_000} minutes. Try again, or check the Cortex backend's LLM configuration.`
+              ? `Generation failed: the model did not finish writing within ${WRITER_TIMEOUT_MS / 60_000} minutes. Try again, or check the LLM configuration.`
               : err instanceof Error
                 ? `Generation failed: ${err.message}`
                 : "Generation failed",
@@ -343,7 +317,7 @@ export async function POST(request: Request) {
       "Cache-Control": "no-cache, no-transform",
       Connection: "keep-alive",
       "X-Accel-Buffering": "no",
+      "X-Request-ID": requestId,
     },
   });
 }
-

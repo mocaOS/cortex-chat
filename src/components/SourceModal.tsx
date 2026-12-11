@@ -4,7 +4,6 @@ import { useState, useEffect, useRef } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Source } from "@/types";
-import { fetchDocumentContent } from "@/lib/api";
 import { t } from "@/lib/i18n";
 import { useLocale } from "@/lib/i18n-client";
 
@@ -13,9 +12,99 @@ interface Props {
   onClose: () => void;
 }
 
+interface ContentChunk {
+  id: string;
+  content: string;
+  chunk_index: number;
+}
+
+interface DocumentContent {
+  id: string;
+  filename: string;
+  sourceUri?: string;
+  chunks: ContentChunk[];
+}
+
+function newRequestId(): string {
+  if (typeof crypto !== "undefined" && crypto.randomUUID) {
+    return crypto.randomUUID();
+  }
+  return Math.random().toString(36).slice(2) + Date.now().toString(36);
+}
+
+/**
+ * Fetch the whole source document. The id can be a Cortex v2 evidence id
+ * (`ev_*`), an `upload://…` / `git://…` source URI, or a bare filename — all
+ * of which may contain routing characters, so the path segment is always
+ * percent-encoded. The proxy decodes it before resolving the anchor.
+ */
+async function fetchDocumentContent(documentId: string): Promise<DocumentContent> {
+  const res = await fetch(
+    `/api/proxy/api/documents/${encodeURIComponent(documentId)}/content`,
+    {
+      headers: { "X-Request-ID": newRequestId() },
+    }
+  );
+  if (!res.ok) throw new Error(`API error: ${res.status}`);
+  return (await res.json()) as DocumentContent;
+}
+
+interface ChunkLocation {
+  before: string;
+  chunk: string;
+  after: string;
+}
+
+/**
+ * Locate the cited passage inside the reassembled document.
+ *
+ * Cortex v2 strips heading breadcrumbs from chunk bodies and re-chunks on
+ * ingest, so the recalled `source.content` is not guaranteed to appear
+ * verbatim in the assembled text. Order of evidence:
+ *   1. the cited chunk id (`chunk.id === source.chunk_id`),
+ *   2. a chunk whose stripped body equals the passage,
+ *   3. the passage as a substring of the assembled text (legacy rows),
+ *   4. no anchor — render the document unhighlighted.
+ */
+function locateSourceChunk(
+  chunks: ContentChunk[],
+  source: Source
+): ChunkLocation | null {
+  const wanted = source.content.trim();
+  if (!wanted) return null;
+  const ordered = [...chunks].sort((a, b) => a.chunk_index - b.chunk_index);
+  const join = (list: ContentChunk[]) =>
+    list
+      .map((c) => c.content)
+      .filter((text) => text.trim().length > 0)
+      .join("\n\n");
+
+  let index = ordered.findIndex((c) => c.id === source.chunk_id);
+  if (index === -1) {
+    index = ordered.findIndex((c) => c.content.trim() === wanted);
+  }
+  if (index !== -1) {
+    return {
+      before: join(ordered.slice(0, index)),
+      // Prefer what the answer actually quoted; fall back to the stored chunk.
+      chunk: wanted || ordered[index].content.trim(),
+      after: join(ordered.slice(index + 1)),
+    };
+  }
+
+  const full = join(ordered);
+  const at = full.indexOf(wanted);
+  if (at === -1) return null;
+  return {
+    before: full.slice(0, at),
+    chunk: wanted,
+    after: full.slice(at + wanted.length),
+  };
+}
+
 export default function SourceModal({ source, onClose }: Props) {
   useLocale();
-  const [fullContent, setFullContent] = useState<string | null>(null);
+  const [doc, setDoc] = useState<DocumentContent | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(false);
   const highlightRef = useRef<HTMLDivElement>(null);
@@ -25,13 +114,9 @@ export default function SourceModal({ source, onClose }: Props) {
 
     async function load() {
       try {
-        const doc = await fetchDocumentContent(source.document_id);
+        const content = await fetchDocumentContent(source.document_id);
         if (cancelled) return;
-
-        const chunkContents = doc.chunks
-          .sort((a, b) => a.chunk_index - b.chunk_index)
-          .map((c) => c.content);
-        setFullContent(chunkContents.join("\n\n"));
+        setDoc(content);
       } catch {
         if (!cancelled) setError(true);
       } finally {
@@ -45,12 +130,12 @@ export default function SourceModal({ source, onClose }: Props) {
 
   // Scroll to highlighted chunk once content loads
   useEffect(() => {
-    if (fullContent && highlightRef.current) {
+    if (doc && highlightRef.current) {
       setTimeout(() => {
         highlightRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
       }, 100);
     }
-  }, [fullContent]);
+  }, [doc]);
 
   function renderContent() {
     if (loading) {
@@ -67,7 +152,7 @@ export default function SourceModal({ source, onClose }: Props) {
       );
     }
 
-    if (error || !fullContent) {
+    if (error || !doc || doc.chunks.length === 0) {
       return (
         <div className="markdown-content text-sm">
           <ReactMarkdown remarkPlugins={[remarkGfm]}>
@@ -77,10 +162,13 @@ export default function SourceModal({ source, onClose }: Props) {
       );
     }
 
-    const chunkText = source.content.trim();
-    const idx = fullContent.indexOf(chunkText);
+    const located = locateSourceChunk(doc.chunks, source);
 
-    if (idx === -1) {
+    if (!located) {
+      const fullContent = [...doc.chunks]
+        .sort((a, b) => a.chunk_index - b.chunk_index)
+        .map((c) => c.content)
+        .join("\n\n");
       return (
         <div className="markdown-content text-sm">
           <ReactMarkdown remarkPlugins={[remarkGfm]}>
@@ -90,15 +178,12 @@ export default function SourceModal({ source, onClose }: Props) {
       );
     }
 
-    const before = fullContent.slice(0, idx);
-    const after = fullContent.slice(idx + chunkText.length);
-
     return (
       <>
-        {before && (
+        {located.before && (
           <div className="markdown-content text-sm opacity-55">
             <ReactMarkdown remarkPlugins={[remarkGfm]}>
-              {before}
+              {located.before}
             </ReactMarkdown>
           </div>
         )}
@@ -108,13 +193,13 @@ export default function SourceModal({ source, onClose }: Props) {
           style={{ borderColor: "var(--accent)" }}
         >
           <ReactMarkdown remarkPlugins={[remarkGfm]}>
-            {chunkText}
+            {located.chunk}
           </ReactMarkdown>
         </div>
-        {after && (
+        {located.after && (
           <div className="markdown-content text-sm opacity-55">
             <ReactMarkdown remarkPlugins={[remarkGfm]}>
-              {after}
+              {located.after}
             </ReactMarkdown>
           </div>
         )}
@@ -175,7 +260,7 @@ export default function SourceModal({ source, onClose }: Props) {
                 className="text-[14px] font-semibold truncate"
                 style={{ color: "var(--fg1)" }}
               >
-                {source.metadata.filename}
+                {doc?.filename || source.metadata.filename}
               </h3>
               <p
                 className="text-[11px]"

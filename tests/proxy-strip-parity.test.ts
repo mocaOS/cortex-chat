@@ -42,9 +42,31 @@ test("structural: the generic proxy deletes all three chat-local identifiers fro
   }
 });
 
-test("structural: upstream retry helper is wired into the streaming route", () => {
+// v2 has no streaming v1 passthrough left to retry: the route streams the
+// in-process engine (`streamCortexV2Ask`), whose recall + writer calls carry
+// their own timeouts. The v1 upstream URL must be gone for good — a leftover
+// `${apiUrl}/api/ask/stream` fetch would silently bypass the v2 engine.
+test("structural: the streaming route runs the Cortex v2 engine, not the v1 passthrough", () => {
   assert.ok(
-    STREAM_ROUTE.includes("fetchUpstreamWithRetry"),
-    "the SSE proxy must retry transient upstream failures before streaming"
+    STREAM_ROUTE.includes("streamCortexV2Ask("),
+    "the SSE route must stream through the Cortex v2 ask engine"
   );
+  assert.ok(
+    !STREAM_ROUTE.includes("/api/ask/stream`"),
+    "the v1 streaming passthrough must not remain in the SSE route"
+  );
+  // The same secrets/locals boundary the v1 proxy enforced: caller's group
+  // read key, request correlation, and the path/usage accounting stay local.
+  for (const needle of [
+    "getGroupChatKey(",
+    "usageEvents",
+    '"X-Request-ID"',
+    "text/event-stream; charset=utf-8",
+    "X-Accel-Buffering",
+  ]) {
+    assert.ok(
+      STREAM_ROUTE.includes(needle),
+      `the SSE route must keep ${needle}`
+    );
+  }
 });

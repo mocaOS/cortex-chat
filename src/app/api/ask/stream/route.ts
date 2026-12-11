@@ -1,16 +1,19 @@
 import { NextResponse } from "next/server";
-import { getAuth, getRequestMeta } from "@/lib/auth/session";
+import { z } from "zod";
+import { getAuth, getRequestMeta, type AuthContext } from "@/lib/auth/session";
 import { isDemoUser } from "@/lib/demo";
-import { getGroupChatKey } from "@/lib/auth/backend-key";
-import { getBackendUrl } from "@/lib/backend";
+import { getGroupChatKey, type ResolvedKey } from "@/lib/auth/backend-key";
+import {
+  ensureScopePrefix,
+  getLlmConfig,
+  isVeniceEndpoint,
+} from "@/lib/backend";
+import { streamCortexV2Ask, type LlmChatMessage } from "@/lib/backend/v2-chat";
 import { db } from "@/lib/db/client";
 import { usageEvents } from "@/lib/db/schema";
 import { newId } from "@/lib/auth/crypto";
 import { getAppSettings } from "@/lib/settings";
-import {
-  injectCortexAnalytics,
-  renderCortexAnalytics,
-} from "@/lib/cortex-analytics";
+import { renderCortexAnalytics } from "@/lib/cortex-analytics";
 import { getUsableAssistant, parseSoulFile } from "@/lib/souls";
 import { canReadChatSession, getAccessibleProject } from "@/lib/projects";
 import { chatSessions } from "@/lib/db/schema";
@@ -21,7 +24,6 @@ import {
   publishChatEvent,
   startLiveTurn,
 } from "@/lib/chat-events";
-import { fetchUpstreamWithRetry } from "@/lib/upstream-sse";
 
 export const dynamic = "force-dynamic";
 
@@ -58,22 +60,82 @@ function demoRateLimitResponse(ip: string): NextResponse | null {
   return null;
 }
 
+// The v2 chat engine answers locally (recall + writer model), so the request
+// body is validated here instead of being forwarded for the daemon's own
+// validation. Unknown fields stay tolerated (`looseObject`): older clients
+// keep sending v1 knobs (`use_graph`, `conversation_memory`) that v2 ignores.
+const AskBody = z.looseObject({
+  question: z.string().trim().min(1).max(20_000),
+  collection_id: z.string().min(1).max(400).nullish(),
+  use_agentic: z.boolean().nullish(),
+  use_reranking: z.boolean().nullish(),
+});
+
+function stringField(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+/** Trim client history to the two roles the writer consumes. */
+function normalizeHistory(raw: unknown): LlmChatMessage[] {
+  if (!Array.isArray(raw)) return [];
+  const out: LlmChatMessage[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const { role, content } = entry as { role?: unknown; content?: unknown };
+    if (role !== "user" && role !== "assistant" && role !== "system") continue;
+    if (typeof content !== "string" || !content.trim()) continue;
+    out.push({ role, content });
+  }
+  return out;
+}
+
 /**
- * SSE streaming proxy with per-user key injection.
- *
- * Browsers always send `Accept-Encoding: gzip` and this header cannot be
- * overridden from client-side fetch. When the backend compresses the SSE
- * stream the browser's decompressor buffers chunks until a full gzip block
- * is available, which defeats real-time streaming. We request upstream with
- * `Accept-Encoding: identity` so data arrives uncompressed.
+ * Scope tokens compare in their canonical `scope:` form so a group key that
+ * stores bare ids and a client that sends `scope:`-prefixed ids (or the
+ * reverse) still line up. `"*"` is the explicit wildcard. Empty list = all.
  */
-export async function POST(request: Request) {
-  const ctx = await getAuth();
+export function collectionAllowed(
+  collectionId: string,
+  collectionIds: string[]
+): boolean {
+  if (collectionIds.length === 0) return true;
+  const wanted = ensureScopePrefix(collectionId).toLowerCase();
+  return collectionIds.some(
+    (id) => id === "*" || ensureScopePrefix(id).toLowerCase() === wanted
+  );
+}
+
+export interface AskStreamInput {
+  ctx: AuthContext | null;
+  bodyText: string;
+  requestId: string;
+  signal: AbortSignal;
+}
+
+/**
+ * SSE ask endpoint. Cortex v2 answers deterministically through
+ * `streamCortexV2Ask` (daemon recall + an OpenAI-compatible writer), emitting
+ * the same frame vocabulary the chat client already parses. Everything
+ * local stays local: auth, group-key lookup, demo throttle, chat-local id
+ * stripping, soul/project/analytics injection, usage accounting and the
+ * live-turn relay.
+ */
+export async function handleAskStream(
+  input: AskStreamInput
+): Promise<Response> {
+  const { ctx, bodyText, requestId, signal } = input;
   if (!ctx) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const resolved = getGroupChatKey(ctx.user);
+  let resolved: ResolvedKey | null;
+  try {
+    resolved = getGroupChatKey(ctx.user);
+  } catch (err) {
+    // A missing APP_ENCRYPTION_KEY must not masquerade as "no chat access".
+    console.error("Group chat key lookup failed:", err);
+    resolved = null;
+  }
   if (!resolved) {
     return NextResponse.json(
       { error: "No chat access. Ask an administrator to assign you to a group." },
@@ -87,48 +149,61 @@ export async function POST(request: Request) {
     if (limited) return limited;
   }
 
-  const apiUrl = getBackendUrl();
-  const body = await request.text();
-
   let parsedBody: Record<string, unknown> | null = null;
   try {
-    parsedBody = JSON.parse(body);
+    const raw = JSON.parse(bodyText);
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      parsedBody = raw as Record<string, unknown>;
+    }
   } catch {}
-  const collectionId =
-    typeof parsedBody?.collection_id === "string"
-      ? (parsedBody.collection_id as string)
-      : null;
-
-  // Soul selection (`assistant_id`) and project context (`project_id`) are
-  // chat-app concepts, stripped before the request goes upstream. Both are
-  // scope-checked: users can only inject souls they may see and projects
-  // they are members of.
-  const assistantId =
-    typeof parsedBody?.assistant_id === "string"
-      ? (parsedBody.assistant_id as string)
-      : null;
-  const projectId =
-    typeof parsedBody?.project_id === "string"
-      ? (parsedBody.project_id as string)
-      : null;
-  // Live-turn relay target (Phase B): the chat session this turn belongs to.
-  // Only honored when the caller is actually a member of that chat.
-  const sessionId =
-    typeof parsedBody?.session_id === "string"
-      ? (parsedBody.session_id as string)
-      : null;
-  let forwardBody = body;
-  if (
-    parsedBody &&
-    ("assistant_id" in parsedBody ||
-      "project_id" in parsedBody ||
-      "session_id" in parsedBody)
-  ) {
-    delete parsedBody.assistant_id;
-    delete parsedBody.project_id;
-    delete parsedBody.session_id;
-    forwardBody = JSON.stringify(parsedBody);
+  if (!parsedBody) {
+    return NextResponse.json({ error: "Invalid payload" }, { status: 400 });
   }
+
+  // Chat-app concepts read BEFORE stripping. Soul selection (`assistant_id`),
+  // project context (`project_id`) and the live-turn relay target
+  // (`session_id`) are resolved locally and must never leak downstream.
+  const assistantId = stringField(parsedBody.assistant_id);
+  const projectId = stringField(parsedBody.project_id);
+  const sessionId = stringField(parsedBody.session_id);
+  delete parsedBody.session_id;
+  delete parsedBody.assistant_id;
+  delete parsedBody.project_id;
+
+  const parsed = AskBody.safeParse(parsedBody);
+  if (!parsed.success) {
+    return NextResponse.json({ error: "Invalid payload" }, { status: 400 });
+  }
+  const question = parsed.data.question;
+  const collectionId = parsed.data.collection_id ?? null;
+
+  // Collection scope allowlist (defense-in-depth; the group key is scoped
+  // upstream as well). Matching both bare and `scope:` forms keeps stored
+  // v1 ids and v2 scope ids interoperable.
+  if (
+    collectionId &&
+    !collectionAllowed(collectionId, resolved.collectionIds)
+  ) {
+    return NextResponse.json(
+      { error: "This collection is not in your group's access scope." },
+      { status: 403 }
+    );
+  }
+
+  // v2 writes answers with the app's own model. A keyless Venice config
+  // otherwise surfaces as a cryptic late 401 mid-stream — say it up front.
+  const llm = getLlmConfig();
+  if (isVeniceEndpoint(llm.baseUrl) && !llm.apiKey) {
+    return NextResponse.json(
+      {
+        error: "LLM_API_KEY is not configured",
+        detail:
+          "Cortex v2 writes answers with an OpenAI-compatible model. Set LLM_API_KEY (Venice) or point LLM_BASE_URL at a local/keyless server.",
+      },
+      { status: 503, headers: { "X-Request-ID": requestId } }
+    );
+  }
+
   // Relay live turns only for shared project chats — personal chats have no
   // watchers by definition.
   let relaySessionId: string | null = null;
@@ -168,84 +243,62 @@ export async function POST(request: Request) {
     })
     .run();
 
-  const rendered = renderCortexAnalytics(
+  const analyticsBlock = renderCortexAnalytics(
     getAppSettings().cortexAnalyticsTemplate,
     ctx.user
   );
-  // All blocks prepend to conversation_history, so inject in reverse of the
-  // intended order — final: [analytics, soul, project instructions, …turns].
-  // None are persisted to chat_messages nor ever echoed to the browser.
-  let upstreamBody = injectCortexAnalytics(forwardBody, projectInstructions);
-  upstreamBody = injectCortexAnalytics(upstreamBody, soulBody);
-  upstreamBody = injectCortexAnalytics(upstreamBody, rendered);
 
-  // Correlation id: reuse the client's, or mint one. The backend echoes and
-  // forwards it to cortex-helper, so all three services log the same id.
-  const requestId = request.headers.get("x-request-id") ?? crypto.randomUUID();
+  const stream = streamCortexV2Ask({
+    question,
+    apiKey: resolved.apiKey,
+    collectionId,
+    useAgentic: parsed.data.use_agentic === true,
+    useReranking: parsed.data.use_reranking ?? undefined,
+    history: normalizeHistory(parsedBody.conversation_history),
+    analyticsBlock,
+    soulBody,
+    projectInstructions,
+    requestId,
+    signal,
+  });
 
-  try {
-    const upstream = await fetchUpstreamWithRetry(
-      `${apiUrl}/api/ask/stream`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-API-Key": resolved.apiKey,
-          "Accept-Encoding": "identity",
-          "X-Request-ID": requestId,
-        },
-        body: upstreamBody,
-      },
-      request.signal
-    );
-
-    if (!upstream.ok) {
-      const errorHeaders: Record<string, string> = {
-        "X-Request-ID": requestId,
-      };
-      // Pass burst rate-limit hints through so the client can honor them.
-      const retryAfter = upstream.headers.get("Retry-After");
-      if (retryAfter) errorHeaders["Retry-After"] = retryAfter;
-
-      return new Response(`Upstream error: ${upstream.status}`, {
-        status: upstream.status,
-        headers: errorHeaders,
-      });
-    }
-
-    if (!upstream.body) {
-      return new Response("No upstream body", { status: 502 });
-    }
-
-    // Phase B live-turn relay: tee the answer stream — one branch to the
-    // asker unchanged, the other parsed for content tokens and re-published
-    // on the chat's bus channel so project members watch the turn live.
-    let responseBody = upstream.body;
-    if (relaySessionId) {
-      const [toClient, toRelay] = upstream.body.tee();
-      responseBody = toClient;
-      const question =
-        typeof parsedBody?.question === "string" ? parsedBody.question : "";
-      const byName = ctx.user.username || ctx.user.email;
-      relayTurn(relaySessionId, ctx.user.id, byName, question, toRelay);
-    }
-
-    return new Response(responseBody, {
-      headers: {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-        "X-Accel-Buffering": "no",
-        "X-Request-ID": requestId,
-      },
-    });
-  } catch (err) {
-    console.error("Stream proxy error:", err);
-    return new Response(JSON.stringify({ error: String(err) }), {
-      status: 502,
-      headers: { "Content-Type": "application/json" },
-    });
+  // Phase B live-turn relay: tee the answer stream — one branch to the asker
+  // unchanged, the other parsed for content tokens and re-published on the
+  // chat's bus channel so project members watch the turn live.
+  let responseBody = stream;
+  if (relaySessionId) {
+    const [toClient, toRelay] = stream.tee();
+    responseBody = toClient;
+    const byName = ctx.user.username || ctx.user.email;
+    relayTurn(relaySessionId, ctx.user.id, byName, question, toRelay);
   }
+
+  return new Response(responseBody, {
+    headers: {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+      "X-Request-ID": requestId,
+    },
+  });
+}
+
+export async function POST(request: Request) {
+  const ctx = await getAuth();
+  if (!ctx) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  // One id per user action: reuse the client's, or mint one. The v2 engine
+  // forwards it to /v1/recall and the writer model, and we echo it here.
+  const requestId =
+    request.headers.get("x-request-id") ?? crypto.randomUUID();
+  return handleAskStream({
+    ctx,
+    bodyText: await request.text(),
+    requestId,
+    signal: request.signal,
+  });
 }
 
 // Reads the teed answer stream and republishes it as bus events: turn_start
