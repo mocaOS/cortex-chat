@@ -15,6 +15,7 @@ const PUBLIC_PATHS = new Set<string>([
   "/api/auth/oidc/login",
   "/api/auth/oidc/callback",
   "/api/config",
+  "/api/health",
   "/api/branding/logo",
 ]);
 
